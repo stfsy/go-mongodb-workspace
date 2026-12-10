@@ -1,0 +1,738 @@
+package workspace
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type memoryStore struct {
+	mu               sync.RWMutex
+	workspaces       map[string]*Workspace
+	memberships      map[string]*Membership // key: workspaceID + ":" + userID
+	failNextCreateMB bool
+}
+
+func newMemoryStore() *memoryStore {
+	return &memoryStore{
+		workspaces:  make(map[string]*Workspace),
+		memberships: make(map[string]*Membership),
+	}
+}
+
+func memKey(workspaceID, userID string) string {
+	return workspaceID + ":" + userID
+}
+
+func (m *memoryStore) ensureIndexes(_ context.Context) error {
+	return nil
+}
+
+func (m *memoryStore) getWorkspaceByID(_ context.Context, id string) (*Workspace, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ws, ok := m.workspaces[id]
+	if !ok {
+		return nil, ErrWorkspaceNotFound
+	}
+	return cloneWorkspace(ws), nil
+}
+
+func (m *memoryStore) createWorkspace(_ context.Context, ws *Workspace) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ws == nil || strings.TrimSpace(ws.ID) == "" || strings.TrimSpace(ws.Name) == "" || !ws.Status.IsValid() {
+		return ErrInvalidInput
+	}
+	if err := validateMetadata(ws.Metadata); err != nil {
+		return err
+	}
+	if _, exists := m.workspaces[ws.ID]; exists {
+		return ErrDuplicateKey
+	}
+	cp := cloneWorkspace(ws)
+	if cp.Version <= 0 {
+		cp.Version = 1
+	}
+	m.workspaces[ws.ID] = cp
+	return nil
+}
+
+func (m *memoryStore) updateWorkspaceMetadata(_ context.Context, workspaceID string, metadata map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := validateMetadata(metadata); err != nil {
+		return err
+	}
+	ws, ok := m.workspaces[workspaceID]
+	if !ok {
+		return ErrWorkspaceNotFound
+	}
+	if ws.Status != StatusActive {
+		return ErrSuspendedWorkspace
+	}
+	ws.Metadata = maps.Clone(metadata)
+	ws.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (m *memoryStore) getMembership(_ context.Context, workspaceID, userID string) (*Membership, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mem, ok := m.memberships[memKey(workspaceID, userID)]
+	if !ok {
+		return nil, ErrMembershipNotFound
+	}
+	return cloneMembership(mem), nil
+}
+
+func (m *memoryStore) listUserMemberships(_ context.Context, userID string) ([]*Membership, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []*Membership
+	for _, mem := range m.memberships {
+		if mem.UserID == userID {
+			out = append(out, cloneMembership(mem))
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryStore) listWorkspaceMemberships(_ context.Context, workspaceID string) ([]*Membership, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []*Membership
+	for _, mem := range m.memberships {
+		if mem.WorkspaceID == workspaceID {
+			out = append(out, cloneMembership(mem))
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryStore) createMembership(_ context.Context, mem *Membership) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failNextCreateMB {
+		m.failNextCreateMB = false
+		return errors.New("injected membership error")
+	}
+	key := memKey(mem.WorkspaceID, mem.UserID)
+	if _, exists := m.memberships[key]; exists {
+		return ErrDuplicateKey
+	}
+	cp := cloneMembership(mem)
+	if cp.Version <= 0 {
+		cp.Version = 1
+	}
+	m.memberships[key] = cp
+	return nil
+}
+
+func (m *memoryStore) createWorkspaceWithMembership(ctx context.Context, ws *Workspace, mem *Membership) error {
+	if err := m.createWorkspace(ctx, ws); err != nil {
+		return err
+	}
+	if err := m.createMembership(ctx, mem); err != nil {
+		m.mu.Lock()
+		delete(m.workspaces, ws.ID)
+		m.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (m *memoryStore) updateMembershipRole(_ context.Context, actorUserID, workspaceID, targetUserID string, role Role) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !role.IsValid() {
+		return ErrInvalidRole
+	}
+
+	ws, ok := m.workspaces[workspaceID]
+	if !ok {
+		return ErrWorkspaceNotFound
+	}
+	if ws.Status != StatusActive {
+		return ErrSuspendedWorkspace
+	}
+
+	actorMem, ok := m.memberships[memKey(workspaceID, actorUserID)]
+	if !ok {
+		return ErrMembershipNotFound
+	}
+	if actorMem.Status != StatusActive {
+		return ErrSuspendedMembership
+	}
+	if !actorMem.Role.Satisfies(RoleAdmin) {
+		return ErrInsufficientRole
+	}
+
+	targetMem, ok := m.memberships[memKey(workspaceID, targetUserID)]
+	if !ok {
+		return ErrMembershipNotFound
+	}
+	if targetMem.Status != StatusActive {
+		return ErrSuspendedMembership
+	}
+	if actorMem.Role != RoleOwner && (role == RoleOwner || targetMem.Role == RoleOwner) {
+		return ErrActorNotAuthorized
+	}
+
+	if targetMem.Role == RoleOwner && role != RoleOwner {
+		otherOwners := 0
+		for _, other := range m.memberships {
+			if other.WorkspaceID == workspaceID && other.Role == RoleOwner && other.Status == StatusActive && other.UserID != targetUserID {
+				otherOwners++
+			}
+		}
+		if otherOwners == 0 {
+			return ErrSoleOwnerLockout
+		}
+	}
+
+	ws.Version++
+	targetMem.Role = role
+	targetMem.Version++
+	targetMem.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (m *memoryStore) addMembership(_ context.Context, actorUserID, workspaceID, targetUserID string, role Role, membershipID string) (*Membership, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !role.IsValid() {
+		return nil, ErrInvalidRole
+	}
+	actorMem, ok := m.memberships[memKey(workspaceID, actorUserID)]
+	if !ok {
+		return nil, ErrMembershipNotFound
+	}
+	if actorMem.Status != StatusActive {
+		return nil, ErrSuspendedMembership
+	}
+	if !actorMem.Role.Satisfies(RoleAdmin) {
+		return nil, ErrInsufficientRole
+	}
+	if actorMem.Role != RoleOwner && role == RoleOwner {
+		return nil, ErrActorNotAuthorized
+	}
+	ws, ok := m.workspaces[workspaceID]
+	if !ok {
+		return nil, ErrWorkspaceNotFound
+	}
+	if ws.Status != StatusActive {
+		return nil, ErrSuspendedWorkspace
+	}
+	key := memKey(workspaceID, targetUserID)
+	if _, exists := m.memberships[key]; exists {
+		return nil, ErrDuplicateKey
+	}
+	now := time.Now().UTC()
+	mem := &Membership{
+		ID:          membershipID,
+		WorkspaceID: workspaceID,
+		UserID:      targetUserID,
+		Role:        role,
+		Status:      StatusActive,
+		Version:     1,
+		JoinedAt:    now,
+		UpdatedAt:   now,
+	}
+	ws.Version++
+	m.memberships[key] = cloneMembership(mem)
+	return cloneMembership(mem), nil
+}
+
+func (m *memoryStore) removeMembership(_ context.Context, actorUserID, workspaceID, targetUserID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ws, ok := m.workspaces[workspaceID]
+	if !ok {
+		return ErrWorkspaceNotFound
+	}
+	if ws.Status != StatusActive {
+		return ErrSuspendedWorkspace
+	}
+	actorMem, ok := m.memberships[memKey(workspaceID, actorUserID)]
+	if !ok {
+		return ErrMembershipNotFound
+	}
+	if actorMem.Status != StatusActive {
+		return ErrSuspendedMembership
+	}
+	key := memKey(workspaceID, targetUserID)
+	targetMem, ok := m.memberships[key]
+	if !ok {
+		return ErrMembershipNotFound
+	}
+	if actorUserID != targetUserID {
+		if !actorMem.Role.Satisfies(RoleAdmin) {
+			return ErrInsufficientRole
+		}
+		if actorMem.Role != RoleOwner && targetMem.Role == RoleOwner {
+			return ErrActorNotAuthorized
+		}
+	}
+	if targetMem.Role == RoleOwner && targetMem.Status == StatusActive {
+		otherOwners := 0
+		for _, other := range m.memberships {
+			if other.WorkspaceID == workspaceID && other.Role == RoleOwner && other.Status == StatusActive && other.UserID != targetUserID {
+				otherOwners++
+			}
+		}
+		if otherOwners == 0 {
+			return ErrSoleOwnerLockout
+		}
+	}
+	ws.Version++
+	delete(m.memberships, key)
+	return nil
+}
+
+func newTestService(t *testing.T) (*Service, *memoryStore) {
+	t.Helper()
+	st := newMemoryStore()
+	svc, err := newServiceWithStore(st)
+	require.NoError(t, err)
+	return svc, st
+}
+
+func TestNewService_RequiresDB(t *testing.T) {
+	svc, err := NewService(nil, MongoConfig{})
+	assert.Error(t, err)
+	assert.Nil(t, svc)
+
+	svc, err = newServiceWithStore(nil)
+	assert.Error(t, err)
+	assert.Nil(t, svc)
+}
+
+func TestRoleHierarchy(t *testing.T) {
+	assert.True(t, RoleOwner.Satisfies(RoleOwner))
+	assert.True(t, RoleOwner.Satisfies(RoleAdmin))
+	assert.True(t, RoleOwner.Satisfies(RoleMember))
+	assert.True(t, RoleAdmin.Satisfies(RoleAdmin))
+	assert.True(t, RoleAdmin.Satisfies(RoleMember))
+	assert.False(t, RoleAdmin.Satisfies(RoleOwner))
+	assert.True(t, RoleMember.Satisfies(RoleMember))
+	assert.False(t, RoleMember.Satisfies(RoleAdmin))
+	assert.False(t, RoleMember.Satisfies(Role("unknown")))
+	assert.True(t, RoleMember.Satisfies(""))
+	// LOW-1: invalid or empty stored role must not satisfy ""
+	assert.False(t, Role("").Satisfies(""))
+	assert.False(t, Role("unknown").Satisfies(""))
+}
+
+func TestCreateWorkspaceForUser_MetadataValidationAndRollback(t *testing.T) {
+	svc, store := newTestService(t)
+	ctx := context.Background()
+
+	// MEDIUM-1: $ prefix, dot, null byte, empty key, and > maxMetadataKeys rejected.
+	_, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_1",
+		Name:     "Acme",
+		Metadata: map[string]string{"$set": "bad"},
+	})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_1",
+		Name:     "Acme",
+		Metadata: map[string]string{"a.b": "bad"},
+	})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_1",
+		Name:     "Acme",
+		Metadata: map[string]string{"a\x00b": "bad"},
+	})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	tooMany := make(map[string]string, maxMetadataKeys+1)
+	for i := 0; i <= maxMetadataKeys; i++ {
+		tooMany[fmt.Sprintf("k%d", i)] = "v"
+	}
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_1",
+		Name:     "Acme",
+		Metadata: tooMany,
+	})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	// MEDIUM-3: Key > 128 bytes, value > 4096 bytes, invalid UTF-8 rejected.
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_1",
+		Name:     "Acme",
+		Metadata: map[string]string{strings.Repeat("k", maxMetadataKeyLen+1): "v"},
+	})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_1",
+		Name:     "Acme",
+		Metadata: map[string]string{"k": strings.Repeat("v", maxMetadataValueLen+1)},
+	})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_1",
+		Name:     "Acme",
+		Metadata: map[string]string{"k": "\xff\xfe"},
+	})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	// MEDIUM-2: If membership creation fails, workspace is rolled back.
+	store.mu.Lock()
+	store.failNextCreateMB = true
+	store.mu.Unlock()
+
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_1",
+		Name:   "Rollback Org",
+	})
+	require.Error(t, err)
+	assert.Empty(t, store.workspaces)
+}
+
+func TestCreateAndIsValidMembership(t *testing.T) {
+	svc, store := newTestService(t)
+	ctx := context.Background()
+
+	ws1, mem1, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_alice",
+		Name:     "Acme Studio",
+		Metadata: map[string]string{"region": "eu"},
+	})
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(ws1.ID, "ws_"))
+	assert.Equal(t, RoleOwner, mem1.Role)
+	assert.Equal(t, int64(1), mem1.Version)
+	assert.Equal(t, "eu", ws1.Metadata["region"])
+
+	ws2, mem2, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_alice",
+		Name:   "Second Org",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, RoleOwner, mem2.Role)
+
+	valid, err := svc.IsValidMembership(ctx, ws2.ID, "usr_alice", RoleMember)
+	require.NoError(t, err)
+	assert.True(t, valid)
+
+	valid, err = svc.IsValidMembership(ctx, ws2.ID, "usr_outsider", RoleMember)
+	require.NoError(t, err)
+	assert.False(t, valid)
+
+	views, err := svc.ListUserWorkspaces(ctx, "usr_alice")
+	require.NoError(t, err)
+	assert.Len(t, views, 2)
+
+	// Suspended workspace returns false.
+	store.mu.Lock()
+	store.workspaces[ws2.ID].Status = StatusSuspended
+	store.mu.Unlock()
+
+	valid, err = svc.IsValidMembership(ctx, ws2.ID, "usr_alice", RoleMember)
+	require.NoError(t, err)
+	assert.False(t, valid)
+}
+
+func TestUpdateMembershipRole_AuthorizationAndSoleOwnerLockout(t *testing.T) {
+	svc, store := newTestService(t)
+	ctx := context.Background()
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_owner",
+		Name:   "Owner Org",
+	})
+	require.NoError(t, err)
+	wsID := ws.ID
+
+	// Sole owner cannot demote themselves.
+	err = svc.UpdateMembershipRole(ctx, "usr_owner", wsID, "usr_owner", RoleAdmin)
+	assert.ErrorIs(t, err, ErrSoleOwnerLockout)
+
+	// Add an admin, a member, a plain member, and a suspended member.
+	require.NoError(t, store.createMembership(ctx, &Membership{ID: "wsm_admin", WorkspaceID: wsID, UserID: "usr_admin", Role: RoleAdmin, Status: StatusActive}))
+	require.NoError(t, store.createMembership(ctx, &Membership{ID: "wsm_member", WorkspaceID: wsID, UserID: "usr_member", Role: RoleMember, Status: StatusActive}))
+	require.NoError(t, store.createMembership(ctx, &Membership{ID: "wsm_plain", WorkspaceID: wsID, UserID: "usr_plain", Role: RoleMember, Status: StatusActive}))
+	require.NoError(t, store.createMembership(ctx, &Membership{ID: "wsm_susp", WorkspaceID: wsID, UserID: "usr_susp", Role: RoleMember, Status: StatusSuspended}))
+
+	// Admin cannot promote member to owner or demote an owner.
+	err = svc.UpdateMembershipRole(ctx, "usr_admin", wsID, "usr_member", RoleOwner)
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	err = svc.UpdateMembershipRole(ctx, "usr_admin", wsID, "usr_owner", RoleMember)
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	// HIGH-1: Suspended target membership cannot be mutated.
+	err = svc.UpdateMembershipRole(ctx, "usr_owner", wsID, "usr_susp", RoleAdmin)
+	assert.ErrorIs(t, err, ErrSuspendedMembership)
+
+	// Admin can promote member to admin.
+	err = svc.UpdateMembershipRole(ctx, "usr_admin", wsID, "usr_member", RoleAdmin)
+	require.NoError(t, err)
+
+	// Plain member cannot update roles.
+	err = svc.UpdateMembershipRole(ctx, "usr_plain", wsID, "usr_admin", RoleMember)
+	assert.ErrorIs(t, err, ErrInsufficientRole)
+}
+
+func TestAddAndRemoveMembership(t *testing.T) {
+	svc, store := newTestService(t)
+	ctx := context.Background()
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_owner",
+		Name:   "Team Org",
+	})
+	require.NoError(t, err)
+	wsID := ws.ID
+
+	// Owner can add an admin, a second owner, and a member.
+	adminMem, err := svc.AddMembership(ctx, "usr_owner", wsID, "usr_admin", RoleAdmin)
+	require.NoError(t, err)
+	assert.Equal(t, RoleAdmin, adminMem.Role)
+	assert.True(t, strings.HasPrefix(adminMem.ID, "wsm_"))
+
+	_, err = svc.AddMembership(ctx, "usr_owner", wsID, "usr_owner2", RoleOwner)
+	require.NoError(t, err)
+
+	// Admin can add a member, but cannot add an owner.
+	_, err = svc.AddMembership(ctx, "usr_admin", wsID, "usr_member", RoleMember)
+	require.NoError(t, err)
+
+	_, err = svc.AddMembership(ctx, "usr_admin", wsID, "usr_bad_owner", RoleOwner)
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	// Duplicate membership fails.
+	_, err = svc.AddMembership(ctx, "usr_owner", wsID, "usr_member", RoleMember)
+	assert.ErrorIs(t, err, ErrDuplicateKey)
+
+	// Member cannot add or remove others.
+	_, err = svc.AddMembership(ctx, "usr_member", wsID, "usr_other", RoleMember)
+	assert.ErrorIs(t, err, ErrInsufficientRole)
+
+	err = svc.RemoveMembership(ctx, "usr_member", wsID, "usr_admin")
+	assert.ErrorIs(t, err, ErrInsufficientRole)
+
+	// Admin cannot remove an owner.
+	err = svc.RemoveMembership(ctx, "usr_admin", wsID, "usr_owner2")
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	// Member can remove themselves.
+	require.NoError(t, svc.RemoveMembership(ctx, "usr_member", wsID, "usr_member"))
+
+	// Active member/owner can list workspace memberships; outsider cannot.
+	list, err := svc.ListWorkspaceMemberships(ctx, "usr_owner", wsID)
+	require.NoError(t, err)
+	assert.Len(t, list, 3)
+
+	_, err = svc.ListWorkspaceMemberships(ctx, "usr_outsider", wsID)
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	// Owner can remove second owner, leaving sole owner; sole owner cannot be removed.
+	require.NoError(t, svc.RemoveMembership(ctx, "usr_owner", wsID, "usr_owner2"))
+	err = svc.RemoveMembership(ctx, "usr_owner", wsID, "usr_owner")
+	assert.ErrorIs(t, err, ErrSoleOwnerLockout)
+
+	// Suspended workspace rejects AddMembership, UpdateMembershipRole, RemoveMembership, and UpdateWorkspaceMetadata.
+	store.mu.Lock()
+	store.workspaces[wsID].Status = StatusSuspended
+	store.mu.Unlock()
+
+	_, err = svc.AddMembership(ctx, "usr_owner", wsID, "usr_new", RoleMember)
+	assert.ErrorIs(t, err, ErrSuspendedWorkspace)
+
+	err = svc.UpdateMembershipRole(ctx, "usr_owner", wsID, "usr_admin", RoleMember)
+	assert.ErrorIs(t, err, ErrSuspendedWorkspace)
+
+	err = svc.RemoveMembership(ctx, "usr_owner", wsID, "usr_admin")
+	assert.ErrorIs(t, err, ErrSuspendedWorkspace)
+
+	err = svc.UpdateWorkspaceMetadata(ctx, wsID, map[string]string{"k": "v"})
+	assert.ErrorIs(t, err, ErrSuspendedWorkspace)
+}
+
+func TestService_IDTrimmingAndValidation(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: " usr_owner ",
+		Name:   "Trimmed Org",
+	})
+	require.NoError(t, err)
+
+	// LOW-1: Padded IDs are trimmed before store lookup/persistence.
+	mem, err := svc.AddMembership(ctx, " usr_owner ", " "+ws.ID+" ", " usr_bob ", RoleMember)
+	require.NoError(t, err)
+	assert.Equal(t, "usr_bob", mem.UserID)
+
+	valid, err := svc.IsValidMembership(ctx, " "+ws.ID+" ", " usr_bob ", RoleMember)
+	require.NoError(t, err)
+	assert.True(t, valid)
+
+	gotWs, err := svc.GetWorkspaceByID(ctx, " "+ws.ID+" ")
+	require.NoError(t, err)
+	assert.Equal(t, ws.ID, gotWs.ID)
+
+	_, err = svc.GetWorkspaceByID(ctx, "   ")
+	assert.ErrorIs(t, err, ErrInvalidInput)
+}
+
+func TestContextCloningIsolation(t *testing.T) {
+	wc := &WorkspaceContext{
+		Workspace:  &Workspace{ID: "ws_1", Metadata: map[string]string{"tier": "free"}},
+		Membership: &Membership{ID: "wsm_1", UserID: "usr_1", Role: RoleOwner},
+	}
+
+	ctx := WithContext(context.Background(), wc)
+	wc.Workspace.Metadata["tier"] = "mutated"
+
+	extracted, ok := FromContext(ctx)
+	require.True(t, ok)
+	assert.Equal(t, "free", extracted.Workspace.Metadata["tier"])
+
+	extracted.Workspace.Metadata["tier"] = "tampered"
+	extracted2, ok := FromContext(ctx)
+	require.True(t, ok)
+	assert.Equal(t, "free", extracted2.Workspace.Metadata["tier"])
+}
+
+func TestRequireWorkspace_ExcludedPathsValidation(t *testing.T) {
+	svc, _ := newTestService(t)
+
+	invalidPatterns := []string{
+		"",
+		" /health",
+		"health",
+		"/health?foo=bar",
+		"/health#frag",
+		"/*",
+		"/public/../*",
+		"/./*",
+		"/public/*/items",
+	}
+	for _, pat := range invalidPatterns {
+		mw, err := svc.RequireWorkspace(RoleMember, MiddlewareConfig{ExcludedPaths: []string{pat}})
+		assert.Error(t, err, "expected error for excluded path %q", pat)
+		assert.Nil(t, mw)
+	}
+}
+
+func TestRequireWorkspace_Middleware(t *testing.T) {
+	svc, store := newTestService(t)
+	ctx := context.Background()
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_owner",
+		Name:   "MW Org",
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, store.createMembership(ctx, &Membership{
+		ID: "wsm_mem", WorkspaceID: ws.ID, UserID: "usr_mem", Role: RoleMember, Status: StatusActive,
+	}))
+
+	type ctxIdentityKey struct{}
+	withIdentity := func(uid, wsID string) func(http.Handler) http.Handler {
+		return func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c := context.WithValue(r.Context(), ctxIdentityKey{}, [2]string{uid, wsID})
+				next.ServeHTTP(w, r.WithContext(c))
+			})
+		}
+	}
+	resolver := func(c context.Context) (string, string, error) {
+		ids, ok := c.Value(ctxIdentityKey{}).([2]string)
+		if !ok || ids[0] == "" {
+			return "", "", errors.New("no user")
+		}
+		if ids[1] == "" {
+			return ids[0], "", errors.New("no workspace")
+		}
+		return ids[0], ids[1], nil
+	}
+
+	mw, err := svc.RequireWorkspace(RoleAdmin, MiddlewareConfig{
+		IdentityResolver: resolver,
+		ExcludedPaths:    []string{"/health", "/public/*"},
+	})
+	require.NoError(t, err)
+
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, ok := FromContext(r.Context())
+		if !ok {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("excluded"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{"ws": got.Workspace.ID, "role": string(got.Membership.Role)})
+	}))
+
+	// 1. Excluded path bypasses workspace check.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "excluded", rec.Body.String())
+
+	// 2. Path traversal and encoded RawPath attempts must NOT bypass auth.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/public/../secret", nil)
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/public/foo", nil)
+	req.URL.RawPath = "/public/%2e%2e/secret"
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	// 3. Unauthenticated request -> 401.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	// 4. Missing workspace -> 403.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	withIdentity("usr_owner", "")(handler).ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 5. Insufficient role (Member < Admin) -> 403.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	withIdentity("usr_mem", ws.ID)(handler).ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 6. LOW-1: Non-member targeting non-existent or existing workspace both return uniform 403.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	withIdentity("usr_outsider", "ws_does_not_exist")(handler).ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 7. LOW-1: Whitespace-padded IDs from custom resolver are trimmed and accepted.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/items", nil)
+	withIdentity(" usr_owner ", " "+ws.ID+" ")(handler).ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), ws.ID)
+}
