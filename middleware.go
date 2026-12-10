@@ -57,7 +57,7 @@ func (s *Service) RequireWorkspace(minRole Role, cfg ...MiddlewareConfig) (func(
 	if len(cfg) > 1 {
 		return nil, errors.New("require workspace accepts at most one middleware configuration")
 	}
-	if minRole != "" && !minRole.IsValid() {
+	if minRole != "" && !s.policy.isValid(minRole) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidRole, minRole)
 	}
 
@@ -116,7 +116,7 @@ func (s *Service) RequireWorkspace(minRole Role, cfg ...MiddlewareConfig) (func(
 				s.reject(w, r, http.StatusForbidden, "Forbidden", "workspace membership is inactive", ErrSuspendedMembership, conf.ErrorHandler, logger)
 				return
 			}
-			if !mem.Role.Satisfies(minRole) {
+			if !s.policy.satisfies(mem.Role, minRole) {
 				s.reject(w, r, http.StatusForbidden, "Forbidden", "insufficient workspace permissions", ErrInsufficientRole, conf.ErrorHandler, logger)
 				return
 			}

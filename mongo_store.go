@@ -35,12 +35,16 @@ type mongoStore struct {
 	workspaces          *mongo.Collection
 	memberships         *mongo.Collection
 	disableTransactions bool
+	policy              rolePolicy
 }
 
-// newMongoStore instantiates a mongoStore using the provided database and optional config.
-func newMongoStore(db *mongo.Database, cfg ...MongoConfig) (*mongoStore, error) {
+// newMongoStore instantiates a mongoStore using the provided database, rolePolicy, and optional config.
+func newMongoStore(db *mongo.Database, policy rolePolicy, cfg ...MongoConfig) (*mongoStore, error) {
 	if db == nil {
 		return nil, errors.New("mongo database must not be nil")
+	}
+	if len(policy.levels) == 0 {
+		policy = defaultRolePolicy()
 	}
 
 	workspacesName := defaultWorkspacesCollection
@@ -70,6 +74,7 @@ func newMongoStore(db *mongo.Database, cfg ...MongoConfig) (*mongoStore, error) 
 		workspaces:          db.Collection(workspacesName),
 		memberships:         db.Collection(membershipsName),
 		disableTransactions: disableTx,
+		policy:              policy,
 	}, nil
 }
 
@@ -249,7 +254,7 @@ func (s *mongoStore) createMembership(ctx context.Context, m *Membership) error 
 	if strings.TrimSpace(m.ID) == "" || strings.TrimSpace(m.WorkspaceID) == "" || strings.TrimSpace(m.UserID) == "" {
 		return fmt.Errorf("%w: membership id, workspace_id, and user_id are required", ErrInvalidInput)
 	}
-	if !m.Role.IsValid() {
+	if !s.policy.isValid(m.Role) {
 		return fmt.Errorf("%w: %q", ErrInvalidRole, m.Role)
 	}
 	if !m.Status.IsValid() {
@@ -302,7 +307,7 @@ func (s *mongoStore) createWorkspaceSequentialWithRollback(ctx context.Context, 
 }
 
 func (s *mongoStore) updateMembershipRole(ctx context.Context, actorUserID, workspaceID, targetUserID string, role Role) error {
-	if !role.IsValid() {
+	if !s.policy.isValid(role) {
 		return fmt.Errorf("%w: %q", ErrInvalidRole, role)
 	}
 
@@ -327,8 +332,8 @@ func (s *mongoStore) updateMembershipRoleInCtx(ctx context.Context, actorUserID,
 	if actorMem.Status != StatusActive {
 		return fmt.Errorf("actor membership is suspended: %w", ErrSuspendedMembership)
 	}
-	if !actorMem.Role.Satisfies(RoleAdmin) {
-		return fmt.Errorf("actor role %q does not satisfy %q: %w", actorMem.Role, RoleAdmin, ErrInsufficientRole)
+	if !s.policy.canManage(actorMem.Role) {
+		return fmt.Errorf("actor role %q is below minimum management role: %w", actorMem.Role, ErrInsufficientRole)
 	}
 
 	current, err := s.getMembership(ctx, workspaceID, targetUserID)
@@ -339,8 +344,8 @@ func (s *mongoStore) updateMembershipRoleInCtx(ctx context.Context, actorUserID,
 		return fmt.Errorf("target membership is suspended: %w", ErrSuspendedMembership)
 	}
 
-	if actorMem.Role != RoleOwner && (role == RoleOwner || current.Role == RoleOwner) {
-		return fmt.Errorf("admin cannot grant or modify owner role: %w", ErrActorNotAuthorized)
+	if !s.policy.canAssignOrModify(actorMem.Role, role) || !s.policy.canAssignOrModify(actorMem.Role, current.Role) {
+		return fmt.Errorf("actor role %q cannot modify %q to %q: %w", actorMem.Role, current.Role, role, ErrActorNotAuthorized)
 	}
 
 	if current.Role == RoleOwner && role != RoleOwner {
@@ -397,7 +402,7 @@ func (s *mongoStore) updateMembershipRoleInCtx(ctx context.Context, actorUserID,
 }
 
 func (s *mongoStore) addMembership(ctx context.Context, actorUserID, workspaceID, targetUserID string, role Role, membershipID string) (*Membership, error) {
-	if !role.IsValid() {
+	if !s.policy.isValid(role) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidRole, role)
 	}
 
@@ -432,11 +437,11 @@ func (s *mongoStore) addMembershipInCtx(ctx context.Context, actorUserID, worksp
 	if actorMem.Status != StatusActive {
 		return nil, fmt.Errorf("actor membership is suspended: %w", ErrSuspendedMembership)
 	}
-	if !actorMem.Role.Satisfies(RoleAdmin) {
-		return nil, fmt.Errorf("actor role %q does not satisfy %q: %w", actorMem.Role, RoleAdmin, ErrInsufficientRole)
+	if !s.policy.canManage(actorMem.Role) {
+		return nil, fmt.Errorf("actor role %q is below minimum management role: %w", actorMem.Role, ErrInsufficientRole)
 	}
-	if actorMem.Role != RoleOwner && role == RoleOwner {
-		return nil, fmt.Errorf("admin cannot add owner: %w", ErrActorNotAuthorized)
+	if !s.policy.canAssignOrModify(actorMem.Role, role) {
+		return nil, fmt.Errorf("actor role %q cannot assign role %q: %w", actorMem.Role, role, ErrActorNotAuthorized)
 	}
 
 	if err := s.bumpWorkspaceVersion(ctx, ws); err != nil {
@@ -489,11 +494,11 @@ func (s *mongoStore) removeMembershipInCtx(ctx context.Context, actorUserID, wor
 	}
 
 	if actorUserID != targetUserID {
-		if !actorMem.Role.Satisfies(RoleAdmin) {
-			return fmt.Errorf("actor role %q does not satisfy %q: %w", actorMem.Role, RoleAdmin, ErrInsufficientRole)
+		if !s.policy.canManage(actorMem.Role) {
+			return fmt.Errorf("actor role %q is below minimum management role: %w", actorMem.Role, ErrInsufficientRole)
 		}
-		if actorMem.Role != RoleOwner && targetMem.Role == RoleOwner {
-			return fmt.Errorf("admin cannot remove owner: %w", ErrActorNotAuthorized)
+		if !s.policy.canAssignOrModify(actorMem.Role, targetMem.Role) {
+			return fmt.Errorf("actor role %q cannot remove role %q: %w", actorMem.Role, targetMem.Role, ErrActorNotAuthorized)
 		}
 	}
 

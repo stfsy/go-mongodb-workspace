@@ -22,13 +22,21 @@ type memoryStore struct {
 	workspaces       map[string]*Workspace
 	memberships      map[string]*Membership // key: workspaceID + ":" + userID
 	failNextCreateMB bool
+	policy           rolePolicy
 }
 
 func newMemoryStore() *memoryStore {
 	return &memoryStore{
 		workspaces:  make(map[string]*Workspace),
 		memberships: make(map[string]*Membership),
+		policy:      defaultRolePolicy(),
 	}
+}
+
+func (m *memoryStore) setRolePolicy(p rolePolicy) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.policy = p
 }
 
 func memKey(workspaceID, userID string) string {
@@ -128,6 +136,9 @@ func (m *memoryStore) createMembership(_ context.Context, mem *Membership) error
 		m.failNextCreateMB = false
 		return errors.New("injected membership error")
 	}
+	if !m.policy.isValid(mem.Role) {
+		return ErrInvalidRole
+	}
 	key := memKey(mem.WorkspaceID, mem.UserID)
 	if _, exists := m.memberships[key]; exists {
 		return ErrDuplicateKey
@@ -156,7 +167,7 @@ func (m *memoryStore) createWorkspaceWithMembership(ctx context.Context, ws *Wor
 func (m *memoryStore) updateMembershipRole(_ context.Context, actorUserID, workspaceID, targetUserID string, role Role) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !role.IsValid() {
+	if !m.policy.isValid(role) {
 		return ErrInvalidRole
 	}
 
@@ -175,7 +186,7 @@ func (m *memoryStore) updateMembershipRole(_ context.Context, actorUserID, works
 	if actorMem.Status != StatusActive {
 		return ErrSuspendedMembership
 	}
-	if !actorMem.Role.Satisfies(RoleAdmin) {
+	if !m.policy.canManage(actorMem.Role) {
 		return ErrInsufficientRole
 	}
 
@@ -186,7 +197,7 @@ func (m *memoryStore) updateMembershipRole(_ context.Context, actorUserID, works
 	if targetMem.Status != StatusActive {
 		return ErrSuspendedMembership
 	}
-	if actorMem.Role != RoleOwner && (role == RoleOwner || targetMem.Role == RoleOwner) {
+	if !m.policy.canAssignOrModify(actorMem.Role, role) || !m.policy.canAssignOrModify(actorMem.Role, targetMem.Role) {
 		return ErrActorNotAuthorized
 	}
 
@@ -212,7 +223,7 @@ func (m *memoryStore) updateMembershipRole(_ context.Context, actorUserID, works
 func (m *memoryStore) addMembership(_ context.Context, actorUserID, workspaceID, targetUserID string, role Role, membershipID string) (*Membership, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !role.IsValid() {
+	if !m.policy.isValid(role) {
 		return nil, ErrInvalidRole
 	}
 	actorMem, ok := m.memberships[memKey(workspaceID, actorUserID)]
@@ -222,10 +233,10 @@ func (m *memoryStore) addMembership(_ context.Context, actorUserID, workspaceID,
 	if actorMem.Status != StatusActive {
 		return nil, ErrSuspendedMembership
 	}
-	if !actorMem.Role.Satisfies(RoleAdmin) {
+	if !m.policy.canManage(actorMem.Role) {
 		return nil, ErrInsufficientRole
 	}
-	if actorMem.Role != RoleOwner && role == RoleOwner {
+	if !m.policy.canAssignOrModify(actorMem.Role, role) {
 		return nil, ErrActorNotAuthorized
 	}
 	ws, ok := m.workspaces[workspaceID]
@@ -278,10 +289,10 @@ func (m *memoryStore) removeMembership(_ context.Context, actorUserID, workspace
 		return ErrMembershipNotFound
 	}
 	if actorUserID != targetUserID {
-		if !actorMem.Role.Satisfies(RoleAdmin) {
+		if !m.policy.canManage(actorMem.Role) {
 			return ErrInsufficientRole
 		}
-		if actorMem.Role != RoleOwner && targetMem.Role == RoleOwner {
+		if !m.policy.canAssignOrModify(actorMem.Role, targetMem.Role) {
 			return ErrActorNotAuthorized
 		}
 	}
@@ -483,8 +494,11 @@ func TestUpdateMembershipRole_AuthorizationAndSoleOwnerLockout(t *testing.T) {
 	err = svc.UpdateMembershipRole(ctx, "usr_owner", wsID, "usr_susp", RoleAdmin)
 	assert.ErrorIs(t, err, ErrSuspendedMembership)
 
-	// Admin can promote member to admin.
+	// Admin cannot promote member to admin (same level as actor); Owner can.
 	err = svc.UpdateMembershipRole(ctx, "usr_admin", wsID, "usr_member", RoleAdmin)
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	err = svc.UpdateMembershipRole(ctx, "usr_owner", wsID, "usr_member", RoleAdmin)
 	require.NoError(t, err)
 
 	// Plain member cannot update roles.
@@ -593,6 +607,124 @@ func TestService_IDTrimmingAndValidation(t *testing.T) {
 
 	_, err = svc.GetWorkspaceByID(ctx, "   ")
 	assert.ErrorIs(t, err, ErrInvalidInput)
+}
+
+func TestCustomFlatRoles(t *testing.T) {
+	// 1. Startup validation rejects invalid custom role definitions.
+	invalidConfigs := []map[Role]int{
+		{"": 50},
+		{" viewer": 50},
+		{Role(strings.Repeat("r", maxRoleLen+1)): 50},
+		{"\xff\xfe": 50},
+		{"bad\nrow": 50},
+		{"bad\x00role": 50},
+		{"$bad": 50},
+		{"bad.role": 50},
+		{RoleOwner: 250},
+		{RoleAdmin: 250},
+		{RoleMember: 50},
+		{"Owner": 250},
+		{"ADMIN": 150},
+		{"viewer": 0},
+		{"viewer": -10},
+		{"superowner": 300},
+		{"superowner": 400},
+		{"same_as_member": 100},
+		{"same_as_admin": 200},
+	}
+	for _, cfg := range invalidConfigs {
+		_, err := newServiceWithStore(newMemoryStore(), WithAdditionalRoles(cfg))
+		assert.ErrorIs(t, err, ErrInvalidRole, "expected ErrInvalidRole for %v", cfg)
+	}
+
+	// 2. Valid custom roles (including shared custom levels) work end-to-end.
+	st := newMemoryStore()
+	svc, err := newServiceWithStore(st, WithAdditionalRoles(map[Role]int{
+		"viewer":    50,
+		"editor":    150,
+		"billing":   150, // shared custom level with editor
+		"moderator": 250,
+	}))
+	require.NoError(t, err)
+
+	assert.True(t, svc.IsValidRole("viewer"))
+	assert.True(t, svc.IsValidRole(RoleOwner))
+	assert.False(t, svc.IsValidRole("unknown"))
+	assert.True(t, svc.RoleSatisfies("editor", "billing"))
+	assert.True(t, svc.RoleSatisfies("moderator", RoleAdmin))
+	assert.False(t, svc.RoleSatisfies("viewer", RoleMember))
+
+	ctx := context.Background()
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_owner",
+		Name:   "Custom Roles Org",
+	})
+	require.NoError(t, err)
+
+	_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_mod", "moderator")
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_admin", RoleAdmin)
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_admin", ws.ID, "usr_editor", "editor")
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_admin", ws.ID, "usr_viewer", "viewer")
+	require.NoError(t, err)
+
+	// 3. Privilege escalation checks:
+	// - editor (150) cannot manage memberships.
+	_, err = svc.AddMembership(ctx, "usr_editor", ws.ID, "usr_other", "viewer")
+	assert.ErrorIs(t, err, ErrInsufficientRole)
+
+	// - Admin (200) cannot assign, modify, or remove moderator (250) or peer Admin (200).
+	_, err = svc.AddMembership(ctx, "usr_admin", ws.ID, "usr_other", "moderator")
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	err = svc.UpdateMembershipRole(ctx, "usr_admin", ws.ID, "usr_mod", "viewer")
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	err = svc.RemoveMembership(ctx, "usr_admin", ws.ID, "usr_mod")
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	_, err = svc.AddMembership(ctx, "usr_admin", ws.ID, "usr_admin2", RoleAdmin)
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	// - Moderator (250) can manage Admin (200) and below, but not Owner (300).
+	err = svc.UpdateMembershipRole(ctx, "usr_mod", ws.ID, "usr_admin", "editor")
+	require.NoError(t, err)
+
+	_, err = svc.AddMembership(ctx, "usr_mod", ws.ID, "usr_bad_owner", RoleOwner)
+	assert.ErrorIs(t, err, ErrActorNotAuthorized)
+
+	// 4. Sub-member role ("viewer": 50) can list workspace memberships.
+	members, err := svc.ListWorkspaceMemberships(ctx, "usr_viewer", ws.ID)
+	require.NoError(t, err)
+	assert.Len(t, members, 5)
+
+	// 5. RequireWorkspace enforces custom roles.
+	type ctxIdentityKey struct{}
+	mw, err := svc.RequireWorkspace("editor", MiddlewareConfig{
+		IdentityResolver: func(c context.Context) (string, string, error) {
+			ids, _ := c.Value(ctxIdentityKey{}).([2]string)
+			return ids[0], ids[1], nil
+		},
+	})
+	require.NoError(t, err)
+
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// viewer (50) < editor (150) -> 403
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/edit", nil).WithContext(context.WithValue(ctx, ctxIdentityKey{}, [2]string{"usr_viewer", ws.ID}))
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// editor (150) >= editor (150) -> 200
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/edit", nil).WithContext(context.WithValue(ctx, ctxIdentityKey{}, [2]string{"usr_editor", ws.ID}))
+	handler.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
 }
 
 func TestContextCloningIsolation(t *testing.T) {

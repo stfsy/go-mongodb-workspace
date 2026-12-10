@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -13,6 +14,11 @@ const (
 	maxMetadataKeys     = 64
 	maxMetadataKeyLen   = 128
 	maxMetadataValueLen = 4096
+	maxRoleLen          = 64
+
+	defaultOwnerLevel  = 300
+	defaultAdminLevel  = 200
+	defaultMemberLevel = 100
 )
 
 // Role defines the authorization tier of a user within a workspace.
@@ -24,7 +30,8 @@ const (
 	RoleMember Role = "member"
 )
 
-// Level returns the numeric priority for role comparison: Owner (3) > Admin (2) > Member (1).
+// Level returns the numeric priority for built-in roles: Owner (3) > Admin (2) > Member (1).
+// For custom roles configured via WithAdditionalRoles, use Service.RoleSatisfies.
 func (r Role) Level() int {
 	switch r {
 	case RoleOwner:
@@ -38,12 +45,14 @@ func (r Role) Level() int {
 	}
 }
 
-// IsValid reports whether r is one of the defined workspace roles.
+// IsValid reports whether r is one of the built-in workspace roles.
+// For custom roles configured via WithAdditionalRoles, use Service.IsValidRole.
 func (r Role) IsValid() bool {
 	return r.Level() > 0
 }
 
-// Satisfies checks whether this role satisfies or exceeds the required role tier.
+// Satisfies checks whether this built-in role satisfies or exceeds the required built-in role tier.
+// For custom roles configured via WithAdditionalRoles, use Service.RoleSatisfies.
 func (r Role) Satisfies(required Role) bool {
 	if required == "" {
 		return r.IsValid()
@@ -52,6 +61,100 @@ func (r Role) Satisfies(required Role) bool {
 		return false
 	}
 	return r.Level() >= required.Level()
+}
+
+type rolePolicy struct {
+	levels         map[Role]int
+	minManageLevel int
+}
+
+func defaultRolePolicy() rolePolicy {
+	return rolePolicy{
+		levels: map[Role]int{
+			RoleOwner:  defaultOwnerLevel,
+			RoleAdmin:  defaultAdminLevel,
+			RoleMember: defaultMemberLevel,
+		},
+		minManageLevel: defaultAdminLevel,
+	}
+}
+
+func newRolePolicy(additional map[Role]int) (rolePolicy, error) {
+	p := defaultRolePolicy()
+	if len(additional) == 0 {
+		return p, nil
+	}
+
+	for r, lvl := range additional {
+		if err := validateCustomRoleName(r); err != nil {
+			return rolePolicy{}, err
+		}
+		if lvl <= 0 || lvl >= defaultOwnerLevel {
+			return rolePolicy{}, fmt.Errorf("%w: custom role %q level %d must be between 1 and %d", ErrInvalidRole, r, lvl, defaultOwnerLevel-1)
+		}
+		if lvl == defaultAdminLevel || lvl == defaultMemberLevel {
+			return rolePolicy{}, fmt.Errorf("%w: custom role %q level %d must not match built-in role levels (%d, %d, %d)", ErrInvalidRole, r, lvl, defaultMemberLevel, defaultAdminLevel, defaultOwnerLevel)
+		}
+		p.levels[r] = lvl
+	}
+	return p, nil
+}
+
+func validateCustomRoleName(r Role) error {
+	s := string(r)
+	if s == "" || strings.TrimSpace(s) != s {
+		return fmt.Errorf("%w: custom role name must not be empty or contain leading/trailing whitespace", ErrInvalidRole)
+	}
+	if len(s) > maxRoleLen {
+		return fmt.Errorf("%w: custom role %q exceeds %d bytes", ErrInvalidRole, r, maxRoleLen)
+	}
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("%w: custom role name is not valid UTF-8", ErrInvalidRole)
+	}
+	if strings.HasPrefix(s, "$") || strings.ContainsRune(s, '.') {
+		return fmt.Errorf("%w: custom role %q must not start with '$' or contain '.'", ErrInvalidRole, r)
+	}
+	for _, ch := range s {
+		if ch == '\x00' || unicode.IsControl(ch) {
+			return fmt.Errorf("%w: custom role %q must not contain control characters", ErrInvalidRole, r)
+		}
+	}
+	if strings.EqualFold(s, string(RoleOwner)) || strings.EqualFold(s, string(RoleAdmin)) || strings.EqualFold(s, string(RoleMember)) {
+		return fmt.Errorf("%w: custom role %q cannot override or collide with built-in roles", ErrInvalidRole, r)
+	}
+	return nil
+}
+
+func (p rolePolicy) level(r Role) int {
+	return p.levels[r]
+}
+
+func (p rolePolicy) isValid(r Role) bool {
+	return p.level(r) > 0
+}
+
+func (p rolePolicy) satisfies(r, required Role) bool {
+	if required == "" {
+		return p.isValid(r)
+	}
+	if !p.isValid(required) {
+		return false
+	}
+	return p.level(r) >= p.level(required)
+}
+
+func (p rolePolicy) canManage(actorRole Role) bool {
+	return p.level(actorRole) >= p.minManageLevel
+}
+
+func (p rolePolicy) canAssignOrModify(actorRole, targetRole Role) bool {
+	if !p.isValid(actorRole) || !p.isValid(targetRole) {
+		return false
+	}
+	if actorRole == RoleOwner {
+		return true
+	}
+	return p.canManage(actorRole) && p.level(targetRole) < p.level(actorRole)
 }
 
 // Status represents the lifecycle state of a workspace or membership.

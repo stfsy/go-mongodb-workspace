@@ -50,20 +50,41 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
+// WithAdditionalRoles registers custom flat roles on top of the built-in roles
+// (RoleOwner: 300, RoleAdmin: 200, RoleMember: 100).
+// Custom roles may share numeric levels with each other (making them interchangeable
+// for authorization checks), but must have levels in [1, 299] excluding 100 and 200.
+func WithAdditionalRoles(roles map[Role]int) Option {
+	cloned := maps.Clone(roles)
+	return func(s *Service) {
+		s.additionalRoles = cloned
+	}
+}
+
 // Service manages multi-tenant workspaces and memberships.
 type Service struct {
-	store  store
-	ids    IDGenerator
-	logger *slog.Logger
+	store           store
+	ids             IDGenerator
+	logger          *slog.Logger
+	additionalRoles map[Role]int
+	policy          rolePolicy
 }
 
 // NewService constructs a new Workspace Service backed by MongoDB.
 func NewService(db *mongo.Database, cfg MongoConfig, opts ...Option) (*Service, error) {
-	ms, err := newMongoStore(db, cfg)
+	svc := newBaseService(opts...)
+	policy, err := newRolePolicy(svc.additionalRoles)
 	if err != nil {
 		return nil, err
 	}
-	return newServiceWithStore(ms, opts...)
+	svc.policy = policy
+
+	ms, err := newMongoStore(db, policy, cfg)
+	if err != nil {
+		return nil, err
+	}
+	svc.store = ms
+	return svc, nil
 }
 
 func newServiceWithStore(st store, opts ...Option) (*Service, error) {
@@ -71,8 +92,21 @@ func newServiceWithStore(st store, opts ...Option) (*Service, error) {
 		return nil, errors.New("workspace store must not be nil")
 	}
 
+	svc := newBaseService(opts...)
+	policy, err := newRolePolicy(svc.additionalRoles)
+	if err != nil {
+		return nil, err
+	}
+	svc.policy = policy
+	svc.store = st
+	if policySetter, ok := st.(interface{ setRolePolicy(rolePolicy) }); ok {
+		policySetter.setRolePolicy(policy)
+	}
+	return svc, nil
+}
+
+func newBaseService(opts ...Option) *Service {
 	svc := &Service{
-		store:  st,
 		ids:    defaultIDGenerator{},
 		logger: slog.Default(),
 	}
@@ -81,7 +115,17 @@ func newServiceWithStore(st store, opts ...Option) (*Service, error) {
 			opt(svc)
 		}
 	}
-	return svc, nil
+	return svc
+}
+
+// IsValidRole reports whether r is a valid built-in or configured custom role.
+func (s *Service) IsValidRole(r Role) bool {
+	return s.policy.isValid(r)
+}
+
+// RoleSatisfies reports whether role satisfies or exceeds required under the Service's role policy.
+func (s *Service) RoleSatisfies(role, required Role) bool {
+	return s.policy.satisfies(role, required)
 }
 
 // EnsureIndexes creates required unique and lookup indexes in MongoDB.
@@ -148,7 +192,7 @@ func (s *Service) IsValidMembership(ctx context.Context, workspaceID, userID str
 	workspaceID = strings.TrimSpace(workspaceID)
 	userID = strings.TrimSpace(userID)
 
-	if minRole != "" && !minRole.IsValid() {
+	if minRole != "" && !s.policy.isValid(minRole) {
 		return false, fmt.Errorf("%w: %q", ErrInvalidRole, minRole)
 	}
 	if workspaceID == "" || userID == "" {
@@ -162,7 +206,7 @@ func (s *Service) IsValidMembership(ctx context.Context, workspaceID, userID str
 		}
 		return false, fmt.Errorf("lookup membership: %w", err)
 	}
-	if mem.Status != StatusActive || !mem.Role.Satisfies(minRole) {
+	if mem.Status != StatusActive || !s.policy.satisfies(mem.Role, minRole) {
 		return false, nil
 	}
 
@@ -220,7 +264,7 @@ func (s *Service) ListWorkspaceMemberships(ctx context.Context, actorUserID, wor
 		return nil, fmt.Errorf("%w: actor_user_id and workspace_id are required", ErrInvalidInput)
 	}
 
-	ok, err := s.IsValidMembership(ctx, workspaceID, actorUserID, RoleMember)
+	ok, err := s.IsValidMembership(ctx, workspaceID, actorUserID, "")
 	if err != nil {
 		return nil, fmt.Errorf("validate actor membership: %w", err)
 	}
@@ -247,7 +291,7 @@ func (s *Service) AddMembership(ctx context.Context, actorUserID, workspaceID, t
 	workspaceID = strings.TrimSpace(workspaceID)
 	targetUserID = strings.TrimSpace(targetUserID)
 
-	if !role.IsValid() {
+	if !s.policy.isValid(role) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidRole, role)
 	}
 	if actorUserID == "" || workspaceID == "" || targetUserID == "" {
@@ -273,7 +317,7 @@ func (s *Service) UpdateMembershipRole(ctx context.Context, actorUserID, workspa
 	workspaceID = strings.TrimSpace(workspaceID)
 	targetUserID = strings.TrimSpace(targetUserID)
 
-	if !newRole.IsValid() {
+	if !s.policy.isValid(newRole) {
 		return fmt.Errorf("%w: %q", ErrInvalidRole, newRole)
 	}
 	if actorUserID == "" || workspaceID == "" || targetUserID == "" {

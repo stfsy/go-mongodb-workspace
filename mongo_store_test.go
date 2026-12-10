@@ -44,7 +44,7 @@ func getTestMongoDatabase(t *testing.T) (*mongo.Database, func()) {
 }
 
 func TestNewMongoStore_Validation(t *testing.T) {
-	st, err := newMongoStore(nil)
+	st, err := newMongoStore(nil, defaultRolePolicy())
 	assert.ErrorContains(t, err, "database must not be nil")
 	assert.Nil(t, st)
 
@@ -54,7 +54,7 @@ func TestNewMongoStore_Validation(t *testing.T) {
 		_ = client.Disconnect(context.Background())
 	}()
 
-	_, err = newMongoStore(client.Database("test_db"), MongoConfig{WorkspacesCollection: " workspaces "})
+	_, err = newMongoStore(client.Database("test_db"), defaultRolePolicy(), MongoConfig{WorkspacesCollection: " workspaces "})
 	assert.Error(t, err)
 }
 
@@ -63,7 +63,7 @@ func TestMongoStore_LifecycleAndIndexes(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	st, err := newMongoStore(db, MongoConfig{DisableTransactions: true})
+	st, err := newMongoStore(db, defaultRolePolicy(), MongoConfig{DisableTransactions: true})
 	require.NoError(t, err)
 	require.NoError(t, st.ensureIndexes(ctx))
 

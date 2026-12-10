@@ -11,8 +11,9 @@ A decoupled, domain-agnostic Go package for multi-tenant workspace isolation and
    - Verifies active `Workspace`, active `Membership`, and `Membership.Role.Satisfies(minRole)` before injecting a cloned `*WorkspaceContext` via `WithContext`.
 
 2. **Hierarchical RBAC & Sole-Owner Protection**:
-   - Supports `RoleOwner` (3) > `RoleAdmin` (2) > `RoleMember` (1).
-   - `UpdateMembershipRole` enforces actor authorization (only owners can grant or modify `RoleOwner`) and prevents demoting the sole active owner (`ErrSoleOwnerLockout`).
+   - Built-in roles use levels `RoleOwner` (`300`) > `RoleAdmin` (`200`) > `RoleMember` (`100`).
+   - Additional custom flat roles can be registered via `WithAdditionalRoles(map[Role]int{...})` with levels in `[1, 299]` excluding `100` and `200` (equal-level custom roles are interchangeable for authorization checks).
+   - `RoleAdmin` (`200`) is the minimum role required to manage memberships, non-owners can only assign/modify/remove roles strictly below their own level, and `RoleOwner` is protected by `ErrSoleOwnerLockout`.
 
 3. **Workspace & Membership Lifecycle**:
    - `CreateWorkspaceForUser` creates a `Workspace` and assigns the caller as `RoleOwner`, keeping user/authentication management outside this module.
