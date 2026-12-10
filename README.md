@@ -1,0 +1,57 @@
+# Go MongoDB Workspace
+
+A decoupled, domain-agnostic Go package for multi-tenant workspace isolation and membership RBAC backed by MongoDB and [`github.com/stfsy/go-mongodb-session`](https://github.com/stfsy/go-mongodb-session).
+
+---
+
+## 1. Architectural Tenets
+
+1. **Session-Backed Tenant Isolation (No Header Spoofing)**:
+   - `RequireWorkspace(minRole)` resolves `userID` and `workspaceID` strictly from the authenticated `go-mongodb-session` request context (`session.UserIDFromContext`, `session.WorkspaceIDFromContext`) by default, eliminating header-based tenant spoofing.
+   - Verifies active `Workspace`, active `Membership`, and `Membership.Role.Satisfies(minRole)` before injecting a cloned `*WorkspaceContext` via `WithContext`.
+
+2. **Hierarchical RBAC & Sole-Owner Protection**:
+   - Supports `RoleOwner` (3) > `RoleAdmin` (2) > `RoleMember` (1).
+   - `UpdateMembershipRole` enforces actor authorization (only owners can grant or modify `RoleOwner`) and prevents demoting the sole active owner (`ErrSoleOwnerLockout`).
+
+3. **Workspace & Membership Lifecycle**:
+   - `CreateWorkspaceForUser` creates a `Workspace` and assigns the caller as `RoleOwner`, keeping user/authentication management outside this module.
+
+4. **Mutation Isolation & BSON-Safe Metadata**:
+   - `Workspace`, `Membership`, and nested `Metadata` maps are deep-cloned across store, service, and context boundaries.
+   - Metadata keys starting with `$`, containing `.`, or containing null bytes are rejected (`ErrInvalidMetadata`).
+
+5. **Sanitized Middleware Responses**:
+   - Rejects requests with sanitized RFC-style JSON problem details (no internal error leakage) while logging full causes via `log/slog`.
+   - `ExcludedPaths` rejects path-traversal sequences (`.`, `..`, `//`, `\`, `%2e`, `%2f`, `%5c`, `%00`).
+
+---
+
+## 2. Package Structure
+
+```text
+go-mongodb-workspace/
+├── go.mod
+├── doc.go
+├── README.md
+├── models.go             # Workspace, Membership, Role, Status, cloning & metadata validation
+├── store.go              # Unexported store interface and exported sentinel errors
+├── mongo_store.go        # Unexported MongoDB v2 store implementation using go-mongodb-queries
+├── mongo_store_test.go   # Integration tests for MongoStore against local MongoDB
+├── service.go            # Lifecycle, RBAC, and social provisioning service
+├── context.go            # WithContext / FromContext helpers for WorkspaceContext
+├── middleware.go         # net/http RequireWorkspace middleware
+└── workspace_test.go     # Hermetic unit tests for service, RBAC, context isolation, and middleware
+```
+
+---
+
+## 3. Running Tests
+
+```bash
+# Unit tests (MongoDB tests skip if MONGODB_URI is unset)
+go test -cover -timeout 30s ./...
+
+# Full suite with MongoDB
+MONGODB_URI="mongodb://127.0.0.1:27017" ./test.sh
+```
