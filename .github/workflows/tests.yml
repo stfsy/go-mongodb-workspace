@@ -1,0 +1,45 @@
+# Terraform Provider testing workflow.
+name: tests
+
+# This GitHub action runs your tests for each pull request and push.
+# Optionally, you can turn it on using a schedule for regular testing.
+on:
+  push:
+
+# Testing only needs permissions to read the repository contents.
+permissions:
+  contents: read
+
+jobs:
+  # Ensure project builds before running testing matrix
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Start MongoDB
+        id: mongodb
+        uses: discue/mongodb-github-action@v2.0.2
+        with:
+          connection-timeout: 90
+          mongodb-version: "8.0"
+
+      - run: go mod download
+
+      - name: Run Tests
+        env:
+          MONGODB_URI: ${{ steps.mongodb.outputs.connection-string }}
+        run: ./test.sh
+
+      - name: Stop MongoDB
+        if: always() # Ensures cleanup runs even if previous steps failed
+        uses: discue/mongodb-github-action/teardown@v2.0.2
