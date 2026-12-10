@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -725,6 +726,225 @@ func TestCustomFlatRoles(t *testing.T) {
 	req = httptest.NewRequest(http.MethodGet, "/api/edit", nil).WithContext(context.WithValue(ctx, ctxIdentityKey{}, [2]string{"usr_editor", ws.ID}))
 	handler.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
+}
+
+type failingIDGen struct {
+	failWS  bool
+	failMem bool
+}
+
+func (f failingIDGen) NewWorkspaceID() (string, error) {
+	if f.failWS {
+		return "", errors.New("ws id gen failed")
+	}
+	return "ws_custom_1", nil
+}
+
+func (f failingIDGen) NewMembershipID() (string, error) {
+	if f.failMem {
+		return "", errors.New("mem id gen failed")
+	}
+	return "wsm_custom_1", nil
+}
+
+func TestModelsAndContext_EdgeCases(t *testing.T) {
+	assert.Nil(t, cloneWorkspace(nil))
+	assert.Nil(t, cloneMembership(nil))
+	assert.Nil(t, cloneWorkspaceContext(nil))
+
+	assert.True(t, StatusActive.IsValid())
+	assert.True(t, StatusSuspended.IsValid())
+	assert.False(t, Status("other").IsValid())
+
+	p := defaultRolePolicy()
+	assert.True(t, p.satisfies(RoleMember, ""))
+	assert.False(t, p.satisfies(Role("bad"), ""))
+	assert.False(t, p.satisfies(RoleOwner, Role("bad")))
+	assert.False(t, p.canAssignOrModify(Role("bad"), RoleMember))
+
+	assert.ErrorIs(t, validateMetadata(map[string]string{"": "v"}), ErrInvalidMetadata)
+
+	// LogValue on Workspace and Membership.
+	var buf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	ws := Workspace{ID: "ws_log", Name: "Secret Name", Status: StatusActive}
+	mem := Membership{ID: "wsm_log", WorkspaceID: "ws_log", UserID: "usr_log", Role: RoleOwner, Status: StatusActive}
+	logger.Info("audit", "ws", ws, "mem", mem)
+	logged := buf.String()
+	assert.Contains(t, logged, "ws_log")
+	assert.NotContains(t, logged, "Secret Name")
+	assert.Contains(t, logged, "wsm_log")
+
+	// WithContext(nil) and FromContext on empty context.
+	ctx := WithContext(context.Background(), nil)
+	got, ok := FromContext(ctx)
+	assert.False(t, ok)
+	assert.Nil(t, got)
+}
+
+func TestService_OptionsAndEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	st := newMemoryStore()
+	var logBuf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	svc, err := newServiceWithStore(st, WithIDGenerator(failingIDGen{}), WithLogger(logger))
+	require.NoError(t, err)
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{UserID: "usr_1", Name: "Custom ID Org"})
+	require.NoError(t, err)
+	assert.Equal(t, "ws_custom_1", ws.ID)
+	require.NoError(t, svc.EnsureIndexes(ctx))
+
+	// ID generator errors.
+	svcFailWS, _ := newServiceWithStore(st, WithIDGenerator(failingIDGen{failWS: true}))
+	_, _, err = svcFailWS.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{UserID: "usr_1", Name: "Fail"})
+	assert.Error(t, err)
+
+	svcFailMem, _ := newServiceWithStore(st, WithIDGenerator(failingIDGen{failMem: true}))
+	_, _, err = svcFailMem.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{UserID: "usr_1", Name: "Fail"})
+	assert.Error(t, err)
+
+	_, err = svcFailMem.AddMembership(ctx, "usr_1", ws.ID, "usr_2", RoleMember)
+	assert.Error(t, err)
+
+	// Input validation errors across Service methods.
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{UserID: "", Name: "X"})
+	assert.ErrorIs(t, err, ErrInvalidInput)
+	_, _, err = svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{UserID: "usr_1", Name: ""})
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	_, err = svc.IsValidMembership(ctx, ws.ID, "usr_1", Role("bad"))
+	assert.ErrorIs(t, err, ErrInvalidRole)
+	_, err = svc.IsValidMembership(ctx, "", "usr_1", RoleMember)
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	_, err = svc.ListUserWorkspaces(ctx, "")
+	assert.ErrorIs(t, err, ErrInvalidInput)
+	_, err = svc.ListWorkspaceMemberships(ctx, "", ws.ID)
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	_, err = svc.AddMembership(ctx, "usr_1", ws.ID, "usr_2", Role("bad"))
+	assert.ErrorIs(t, err, ErrInvalidRole)
+	_, err = svc.AddMembership(ctx, "", ws.ID, "usr_2", RoleMember)
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	err = svc.UpdateMembershipRole(ctx, "usr_1", ws.ID, "usr_1", Role("bad"))
+	assert.ErrorIs(t, err, ErrInvalidRole)
+	err = svc.UpdateMembershipRole(ctx, "", ws.ID, "usr_1", RoleMember)
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	err = svc.RemoveMembership(ctx, "", ws.ID, "usr_1")
+	assert.ErrorIs(t, err, ErrInvalidInput)
+
+	_, err = svc.GetWorkspaceByID(ctx, "ws_missing")
+	assert.ErrorIs(t, err, ErrWorkspaceNotFound)
+
+	err = svc.UpdateWorkspaceMetadata(ctx, "", nil)
+	assert.ErrorIs(t, err, ErrInvalidInput)
+	err = svc.UpdateWorkspaceMetadata(ctx, ws.ID, map[string]string{"$bad": "1"})
+	assert.ErrorIs(t, err, ErrInvalidMetadata)
+
+	// IsValidMembership with suspended membership & insufficient role & missing workspace.
+	require.NoError(t, st.createMembership(ctx, &Membership{ID: "wsm_s", WorkspaceID: ws.ID, UserID: "usr_susp", Role: RoleMember, Status: StatusSuspended}))
+	ok, err := svc.IsValidMembership(ctx, ws.ID, "usr_susp", RoleMember)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	ok, err = svc.IsValidMembership(ctx, ws.ID, "usr_1", RoleOwner)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	require.NoError(t, st.createMembership(ctx, &Membership{ID: "wsm_m", WorkspaceID: ws.ID, UserID: "usr_m", Role: RoleMember, Status: StatusActive}))
+	ok, err = svc.IsValidMembership(ctx, ws.ID, "usr_m", RoleAdmin)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	// ListUserWorkspaces skips suspended/missing workspaces and suspended memberships.
+	require.NoError(t, st.createMembership(ctx, &Membership{ID: "wsm_orphan", WorkspaceID: "ws_gone", UserID: "usr_1", Role: RoleMember, Status: StatusActive}))
+	views, err := svc.ListUserWorkspaces(ctx, "usr_1")
+	require.NoError(t, err)
+	assert.Len(t, views, 1)
+
+	st.mu.Lock()
+	st.workspaces[ws.ID].Status = StatusSuspended
+	st.mu.Unlock()
+	views, err = svc.ListUserWorkspaces(ctx, "usr_1")
+	require.NoError(t, err)
+	assert.Empty(t, views)
+}
+
+func TestMiddleware_AdditionalBranches(t *testing.T) {
+	svc, st := newTestService(t)
+	ctx := context.Background()
+
+	// defaultSessionIdentityResolver without session in context.
+	_, _, err := defaultSessionIdentityResolver(ctx)
+	assert.Error(t, err)
+
+	// Too many configs / invalid minRole.
+	_, err = svc.RequireWorkspace(RoleMember, MiddlewareConfig{}, MiddlewareConfig{})
+	assert.Error(t, err)
+	_, err = svc.RequireWorkspace(Role("bad"))
+	assert.ErrorIs(t, err, ErrInvalidRole)
+
+	// isCanonicalRequestPath edge cases.
+	assert.False(t, isCanonicalRequestPath("", ""))
+	assert.False(t, isCanonicalRequestPath("no-slash", ""))
+	assert.True(t, isCanonicalRequestPath("/", ""))
+	assert.False(t, isCanonicalRequestPath("//", ""))
+	assert.False(t, isCanonicalRequestPath("/a\\b", ""))
+	assert.False(t, isCanonicalRequestPath("/a\x00b", ""))
+	assert.False(t, isCanonicalRequestPath("/a//b", ""))
+	assert.False(t, isCanonicalRequestPath("/./a", ""))
+	assert.True(t, isPathExcluded("/public", "", []string{"/public/*"}))
+	assert.False(t, isPathExcluded("/other", "", []string{"", "/public/*"}))
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{UserID: "usr_owner", Name: "MW Edge"})
+	require.NoError(t, err)
+	require.NoError(t, st.createMembership(ctx, &Membership{ID: "wsm_s", WorkspaceID: ws.ID, UserID: "usr_susp", Role: RoleMember, Status: StatusSuspended}))
+
+	type ctxIdentityKey struct{}
+	var customErrStatus int
+	mw, err := svc.RequireWorkspace(RoleMember, MiddlewareConfig{
+		IdentityResolver: func(c context.Context) (string, string, error) {
+			ids, _ := c.Value(ctxIdentityKey{}).([2]string)
+			return ids[0], ids[1], nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, status int, _ error) {
+			customErrStatus = status
+			w.WriteHeader(status)
+		},
+	})
+	require.NoError(t, err)
+	h := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+
+	// Suspended membership -> 403 via custom ErrorHandler.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api", nil).WithContext(context.WithValue(ctx, ctxIdentityKey{}, [2]string{"usr_susp", ws.ID})))
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, http.StatusForbidden, customErrStatus)
+
+	// Suspended workspace -> 403.
+	st.mu.Lock()
+	st.workspaces[ws.ID].Status = StatusSuspended
+	st.mu.Unlock()
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api", nil).WithContext(context.WithValue(ctx, ctxIdentityKey{}, [2]string{"usr_owner", ws.ID})))
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// Missing workspace with valid membership -> 403.
+	st.mu.Lock()
+	delete(st.workspaces, ws.ID)
+	st.mu.Unlock()
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api", nil).WithContext(context.WithValue(ctx, ctxIdentityKey{}, [2]string{"usr_owner", ws.ID})))
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	// IsValidMembership with missing workspace -> (false, nil).
+	ok, err := svc.IsValidMembership(ctx, ws.ID, "usr_owner", RoleMember)
+	require.NoError(t, err)
+	assert.False(t, ok)
 }
 
 func TestContextCloningIsolation(t *testing.T) {

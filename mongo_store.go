@@ -167,7 +167,7 @@ func (s *mongoStore) updateWorkspaceMetadata(ctx context.Context, workspaceID st
 
 	upd := mq.NewUpdate().Set("updated_at", time.Now().UTC())
 	if metadata != nil {
-		upd = upd.Set("metadata", maps.Clone(metadata))
+		upd = upd.SetStringMap("metadata", maps.Clone(metadata))
 	} else {
 		upd = upd.Unset("metadata")
 	}
