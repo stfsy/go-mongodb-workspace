@@ -1,0 +1,28 @@
+# Changelog
+
+## [1.0.0](https://github.com/stfsy/go-mongodb-workspace/compare/v0.1.0...v1.0.0) (2026-12-10)
+
+
+### Features
+
+* add libary code ([7a91b99](https://github.com/stfsy/go-mongodb-workspace/commit/7a91b9944765924fdfe20b2382581ca4d05d2757))
+* support additional custom roles ([6607251](https://github.com/stfsy/go-mongodb-workspace/commit/66072516f81050f5ef1d6844f2e3cf6a82de346d))
+
+
+### Bug Fixes
+
+* check cursor.Close error in findMemberships ([ce289fd](https://github.com/stfsy/go-mongodb-workspace/commit/ce289fde8634efeb99ab4b6a7c35fb2377ee4333))
+* use mq.SetStringMap for metadata updates and expand test coverage above 90% ([06d6e32](https://github.com/stfsy/go-mongodb-workspace/commit/06d6e323e0e7e3f9a97cca51a20f2490bfa1998c))
+
+
+### Miscellaneous Chores
+
+* add copilot instructions ([b72a4b5](https://github.com/stfsy/go-mongodb-workspace/commit/b72a4b5ca16fc48406da09c6f39665499dee9f33))
+* add dependabot config ([cb62b09](https://github.com/stfsy/go-mongodb-workspace/commit/cb62b09a325f10a0baa01787e4dfe5ccee52ade2))
+* add gitignore ([fa8731d](https://github.com/stfsy/go-mongodb-workspace/commit/fa8731db3b8b3fe363e051ba636be372c09bd7c4))
+* add license ([61589c3](https://github.com/stfsy/go-mongodb-workspace/commit/61589c366c8151c30b44c08351e8f8c0fae67f88))
+* add release please config ([914b887](https://github.com/stfsy/go-mongodb-workspace/commit/914b8872c033d3ef22204ac2f79bae0109fb4457))
+* add scripts ([acf42e5](https://github.com/stfsy/go-mongodb-workspace/commit/acf42e5cf640eafaf1b36676780bdc55e88f45d5))
+* **ci:** add workflows ([ec973b9](https://github.com/stfsy/go-mongodb-workspace/commit/ec973b929636a25580a8a09bb6773f21ae0d28bf))
+* **docs:** add docs ([87b8734](https://github.com/stfsy/go-mongodb-workspace/commit/87b873454a66b46be3e9b39c162af8eae544658b))
+* release 1.0.0 ([7ea5149](https://github.com/stfsy/go-mongodb-workspace/commit/7ea5149ee316f1309e3d8fc1fa1944c05a4482be))
