@@ -233,7 +233,9 @@ func (s *mongoStore) findMemberships(ctx context.Context, filter any) ([]*Member
 	if err != nil {
 		return nil, fmt.Errorf("find memberships: %w", err)
 	}
-	defer cursor.Close(ctx)
+	defer func() {
+		_ = cursor.Close(ctx)
+	}()
 
 	var raw []*Membership
 	if err := cursor.All(ctx, &raw); err != nil {
