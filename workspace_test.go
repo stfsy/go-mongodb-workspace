@@ -67,6 +67,9 @@ func (m *memoryStore) createWorkspace(_ context.Context, ws *Workspace) error {
 	if err := validateMetadata(ws.Metadata); err != nil {
 		return err
 	}
+	if err := validateData(ws.Data); err != nil {
+		return err
+	}
 	if _, exists := m.workspaces[ws.ID]; exists {
 		return ErrDuplicateKey
 	}
@@ -92,6 +95,35 @@ func (m *memoryStore) updateWorkspaceMetadata(_ context.Context, workspaceID str
 		return ErrSuspendedWorkspace
 	}
 	ws.Metadata = maps.Clone(metadata)
+	ws.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func (m *memoryStore) updateWorkspaceData(_ context.Context, actorUserID, workspaceID string, data map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := validateData(data); err != nil {
+		return err
+	}
+	ws, ok := m.workspaces[workspaceID]
+	if !ok {
+		return ErrWorkspaceNotFound
+	}
+	if ws.Status != StatusActive {
+		return ErrSuspendedWorkspace
+	}
+	actorMem, ok := m.memberships[memKey(workspaceID, actorUserID)]
+	if !ok {
+		return ErrMembershipNotFound
+	}
+	if actorMem.Status != StatusActive {
+		return ErrSuspendedMembership
+	}
+	if !m.policy.canManage(actorMem.Role) {
+		return ErrInsufficientRole
+	}
+	ws.Data = maps.Clone(data)
+	ws.Version++
 	ws.UpdatedAt = time.Now().UTC()
 	return nil
 }
@@ -1229,5 +1261,111 @@ func TestService_DeleteWorkspace(t *testing.T) {
 
 		_, err = svc.GetWorkspaceByID(ctx, ws.ID)
 		assert.ErrorIs(t, err, ErrWorkspaceNotFound)
+	})
+}
+
+func TestService_WorkspaceData(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("create with arbitrary data and clone isolation", func(t *testing.T) {
+		svc, _ := newTestService(t)
+
+		largeValue := strings.Repeat("x", maxMetadataValueLen+128)
+		inputData := make(map[string]string, maxMetadataKeys+10)
+		for i := range maxMetadataKeys + 10 {
+			inputData[fmt.Sprintf("key_%d", i)] = "val"
+		}
+		inputData["large"] = largeValue
+
+		ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+			UserID: "usr_owner",
+			Name:   "Data Org",
+			Data:   inputData,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, largeValue, ws.Data["large"])
+		assert.Len(t, ws.Data, maxMetadataKeys+11)
+
+		// Mutating caller input or returned workspace does not affect stored state.
+		inputData["large"] = "mutated_input"
+		ws.Data["large"] = "mutated_returned"
+
+		got, err := svc.GetWorkspaceByID(ctx, ws.ID)
+		require.NoError(t, err)
+		assert.Equal(t, largeValue, got.Data["large"])
+	})
+
+	t.Run("rejects invalid data keys and invalid UTF-8", func(t *testing.T) {
+		svc, _ := newTestService(t)
+		ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+			UserID: "usr_owner",
+			Name:   "Valid Org",
+		})
+		require.NoError(t, err)
+
+		invalidMaps := []map[string]string{
+			{"": "empty"},
+			{"$set": "operator"},
+			{"nested.key": "dot"},
+			{"null\x00byte": "ctrl"},
+			{"\xff": "bad_utf8_key"},
+			{"ok": "\xff"},
+		}
+		for _, bad := range invalidMaps {
+			_, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+				UserID: "usr_owner",
+				Name:   "Bad Org",
+				Data:   bad,
+			})
+			assert.ErrorIs(t, err, ErrInvalidData)
+
+			err = svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, bad)
+			assert.ErrorIs(t, err, ErrInvalidData)
+		}
+	})
+
+	t.Run("input validation, RBAC, status checks, and unset", func(t *testing.T) {
+		svc, st := newTestService(t)
+		ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+			UserID: "usr_owner",
+			Name:   "RBAC Data Org",
+		})
+		require.NoError(t, err)
+
+		_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_admin", RoleAdmin)
+		require.NoError(t, err)
+		_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_member", RoleMember)
+		require.NoError(t, err)
+		_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_susp_admin", RoleAdmin)
+		require.NoError(t, err)
+
+		st.mu.Lock()
+		st.memberships[memKey(ws.ID, "usr_susp_admin")].Status = StatusSuspended
+		st.mu.Unlock()
+
+		assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "", ws.ID, map[string]string{"a": "1"}), ErrInvalidInput)
+		assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", "   ", map[string]string{"a": "1"}), ErrInvalidInput)
+		assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", "ws_missing", map[string]string{"a": "1"}), ErrWorkspaceNotFound)
+		assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_outsider", ws.ID, map[string]string{"a": "1"}), ErrMembershipNotFound)
+		assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_susp_admin", ws.ID, map[string]string{"a": "1"}), ErrSuspendedMembership)
+		assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_member", ws.ID, map[string]string{"a": "1"}), ErrInsufficientRole)
+
+		// Admin and Owner can update data.
+		require.NoError(t, svc.UpdateWorkspaceData(ctx, " usr_admin ", " "+ws.ID+" ", map[string]string{"theme": "dark"}))
+		got, err := svc.GetWorkspaceByID(ctx, ws.ID)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"theme": "dark"}, got.Data)
+
+		// Nil data clears Data.
+		require.NoError(t, svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, nil))
+		got, err = svc.GetWorkspaceByID(ctx, ws.ID)
+		require.NoError(t, err)
+		assert.Nil(t, got.Data)
+
+		// Suspended workspace rejects UpdateWorkspaceData.
+		st.mu.Lock()
+		st.workspaces[ws.ID].Status = StatusSuspended
+		st.mu.Unlock()
+		assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, map[string]string{"theme": "light"}), ErrSuspendedWorkspace)
 	})
 }

@@ -307,3 +307,60 @@ func TestMongoStore_DeleteWorkspace(t *testing.T) {
 	_, err = svc.GetWorkspaceByID(ctx, wsKeep.ID)
 	assert.ErrorIs(t, err, ErrWorkspaceNotFound)
 }
+
+func TestMongoStore_WorkspaceData(t *testing.T) {
+	db, cleanup := getTestMongoDatabase(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	st, err := newMongoStore(db, defaultRolePolicy(), MongoConfig{DisableTransactions: true})
+	require.NoError(t, err)
+	require.NoError(t, st.ensureIndexes(ctx))
+
+	svc, err := NewService(db, MongoConfig{DisableTransactions: true})
+	require.NoError(t, err)
+
+	assert.ErrorIs(t, st.createWorkspace(ctx, &Workspace{
+		ID:     "ws_bad_data",
+		Name:   "Bad Data",
+		Status: StatusActive,
+		Data:   map[string]string{"$bad": "1"},
+	}), ErrInvalidData)
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_owner",
+		Name:   "Mongo Data Org",
+		Data:   map[string]string{"region": "eu-central"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"region": "eu-central"}, ws.Data)
+
+	_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_admin", RoleAdmin)
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_member", RoleMember)
+	require.NoError(t, err)
+
+	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_member", ws.ID, map[string]string{"k": "v"}), ErrInsufficientRole)
+	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_outsider", ws.ID, map[string]string{"k": "v"}), ErrMembershipNotFound)
+	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", "ws_missing", map[string]string{"k": "v"}), ErrWorkspaceNotFound)
+	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, map[string]string{"bad.key": "v"}), ErrInvalidData)
+
+	require.NoError(t, svc.UpdateWorkspaceData(ctx, "usr_admin", ws.ID, map[string]string{"region": "us-east", "tier": "pro"}))
+	got, err := svc.GetWorkspaceByID(ctx, ws.ID)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"region": "us-east", "tier": "pro"}, got.Data)
+
+	require.NoError(t, svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, nil))
+	got, err = svc.GetWorkspaceByID(ctx, ws.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got.Data)
+
+	suspFilter, err := mq.Eq("_id", ws.ID).Build()
+	require.NoError(t, err)
+	suspUpd, err := mq.NewUpdate().Set("status", StatusSuspended).Build()
+	require.NoError(t, err)
+	_, err = st.workspaces.UpdateOne(ctx, suspFilter, suspUpd)
+	require.NoError(t, err)
+
+	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, map[string]string{"k": "v"}), ErrSuspendedWorkspace)
+}

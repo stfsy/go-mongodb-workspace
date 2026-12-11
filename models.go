@@ -8,6 +8,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	mq "github.com/stfsy/go-mongodb-queries"
 )
 
 const (
@@ -177,6 +179,7 @@ type Workspace struct {
 	Status    Status            `bson:"status"             json:"status"`
 	Version   int64             `bson:"version"            json:"-"`
 	Metadata  map[string]string `bson:"metadata,omitempty" json:"metadata,omitempty"`
+	Data      map[string]string `bson:"data,omitempty"     json:"data,omitempty"`
 	CreatedAt time.Time         `bson:"created_at"         json:"created_at"`
 	UpdatedAt time.Time         `bson:"updated_at"         json:"updated_at"`
 }
@@ -223,6 +226,7 @@ type CreateWorkspaceInput struct {
 	UserID   string
 	Name     string
 	Metadata map[string]string
+	Data     map[string]string
 }
 
 func cloneWorkspace(w *Workspace) *Workspace {
@@ -232,6 +236,9 @@ func cloneWorkspace(w *Workspace) *Workspace {
 	cp := *w
 	if w.Metadata != nil {
 		cp.Metadata = maps.Clone(w.Metadata)
+	}
+	if w.Data != nil {
+		cp.Data = maps.Clone(w.Data)
 	}
 	return &cp
 }
@@ -287,6 +294,14 @@ func validateMetadata(m map[string]string) error {
 		if !utf8.ValidString(v) {
 			return fmt.Errorf("%w: metadata value for %q is not valid UTF-8", ErrInvalidMetadata, k)
 		}
+	}
+	return nil
+}
+
+// validateData verifies that arbitrary workspace data keys and values are BSON-safe and valid UTF-8.
+func validateData(d map[string]string) error {
+	if err := mq.ValidateStringMap(d); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidData, err)
 	}
 	return nil
 }

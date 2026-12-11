@@ -129,6 +129,9 @@ func (s *mongoStore) createWorkspace(ctx context.Context, ws *Workspace) error {
 	if err := validateMetadata(ws.Metadata); err != nil {
 		return fmt.Errorf("create workspace: %w", err)
 	}
+	if err := validateData(ws.Data); err != nil {
+		return fmt.Errorf("create workspace: %w", err)
+	}
 
 	stored := cloneWorkspace(ws)
 	if stored.Version <= 0 {
@@ -165,14 +168,10 @@ func (s *mongoStore) updateWorkspaceMetadata(ctx context.Context, workspaceID st
 		return fmt.Errorf("build workspace filter: %w", err)
 	}
 
-	upd := mq.NewUpdate().Set("updated_at", time.Now().UTC())
-	if metadata != nil {
-		upd = upd.SetStringMap("metadata", maps.Clone(metadata))
-	} else {
-		upd = upd.Unset("metadata")
-	}
-
-	update, err := upd.Build()
+	update, err := mq.NewUpdate().
+		Set("updated_at", time.Now().UTC()).
+		SetOrUnsetStringMap("metadata", maps.Clone(metadata)).
+		Build()
 	if err != nil {
 		return fmt.Errorf("build workspace metadata update: %w", err)
 	}
@@ -183,6 +182,64 @@ func (s *mongoStore) updateWorkspaceMetadata(ctx context.Context, workspaceID st
 	}
 	if res.MatchedCount == 0 {
 		return ErrSuspendedWorkspace
+	}
+	return nil
+}
+
+func (s *mongoStore) updateWorkspaceData(ctx context.Context, actorUserID, workspaceID string, data map[string]string) error {
+	if err := validateData(data); err != nil {
+		return fmt.Errorf("update workspace data: %w", err)
+	}
+
+	return s.runInTx(ctx, func(sc context.Context) error {
+		return s.updateWorkspaceDataInCtx(sc, actorUserID, workspaceID, data)
+	})
+}
+
+func (s *mongoStore) updateWorkspaceDataInCtx(ctx context.Context, actorUserID, workspaceID string, data map[string]string) error {
+	ws, err := s.getWorkspaceByID(ctx, workspaceID)
+	if err != nil {
+		return fmt.Errorf("lookup workspace: %w", err)
+	}
+	if ws.Status != StatusActive {
+		return fmt.Errorf("workspace %q is suspended: %w", workspaceID, ErrSuspendedWorkspace)
+	}
+
+	actorMem, err := s.getMembership(ctx, workspaceID, actorUserID)
+	if err != nil {
+		return fmt.Errorf("lookup actor membership: %w", err)
+	}
+	if actorMem.Status != StatusActive {
+		return fmt.Errorf("actor membership is suspended: %w", ErrSuspendedMembership)
+	}
+	if !s.policy.canManage(actorMem.Role) {
+		return fmt.Errorf("actor role %q is below minimum management role: %w", actorMem.Role, ErrInsufficientRole)
+	}
+
+	filter, err := mq.And(
+		mq.Eq("_id", ws.ID),
+		mq.Eq("status", StatusActive),
+		mq.Eq("version", ws.Version),
+	).Build()
+	if err != nil {
+		return fmt.Errorf("build workspace data cas filter: %w", err)
+	}
+
+	update, err := mq.NewUpdate().
+		Set("version", ws.Version+1).
+		Set("updated_at", time.Now().UTC()).
+		SetOrUnsetStringMap("data", maps.Clone(data)).
+		Build()
+	if err != nil {
+		return fmt.Errorf("build workspace data update: %w", err)
+	}
+
+	res, err := s.workspaces.UpdateOne(ctx, filter, update)
+	if err != nil {
+		return fmt.Errorf("update workspace data: %w", err)
+	}
+	if res.MatchedCount == 0 {
+		return ErrConcurrentModification
 	}
 	return nil
 }

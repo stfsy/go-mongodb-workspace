@@ -19,6 +19,7 @@ var (
 	ErrInvalidRole            = errors.New("invalid workspace role")
 	ErrInvalidInput           = errors.New("invalid input")
 	ErrInvalidMetadata        = errors.New("invalid metadata")
+	ErrInvalidData            = errors.New("invalid data")
 )
 
 // store declares internal persistence contracts for Workspaces and Memberships.
@@ -30,6 +31,7 @@ type store interface {
 	getWorkspaceByID(ctx context.Context, id string) (*Workspace, error)
 	createWorkspace(ctx context.Context, ws *Workspace) error
 	updateWorkspaceMetadata(ctx context.Context, workspaceID string, metadata map[string]string) error
+	updateWorkspaceData(ctx context.Context, actorUserID, workspaceID string, data map[string]string) error
 	deleteWorkspace(ctx context.Context, actorUserID, workspaceID string) error
 
 	// Membership operations

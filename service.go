@@ -147,6 +147,9 @@ func (s *Service) CreateWorkspaceForUser(ctx context.Context, input CreateWorksp
 	if err := validateMetadata(input.Metadata); err != nil {
 		return nil, nil, fmt.Errorf("create workspace metadata: %w", err)
 	}
+	if err := validateData(input.Data); err != nil {
+		return nil, nil, fmt.Errorf("create workspace data: %w", err)
+	}
 
 	wsID, err := s.ids.NewWorkspaceID()
 	if err != nil {
@@ -164,6 +167,7 @@ func (s *Service) CreateWorkspaceForUser(ctx context.Context, input CreateWorksp
 		Status:    StatusActive,
 		Version:   1,
 		Metadata:  maps.Clone(input.Metadata),
+		Data:      maps.Clone(input.Data),
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -370,6 +374,24 @@ func (s *Service) UpdateWorkspaceMetadata(ctx context.Context, workspaceID strin
 		return fmt.Errorf("update workspace metadata: %w", err)
 	}
 	return s.store.updateWorkspaceMetadata(ctx, workspaceID, metadata)
+}
+
+// UpdateWorkspaceData updates arbitrary non-metadata key-value data on an active
+// workspace after verifying that actorUserID holds an active management role
+// (RoleAdmin or RoleOwner).
+func (s *Service) UpdateWorkspaceData(ctx context.Context, actorUserID, workspaceID string, data map[string]string) error {
+	actorUserID = strings.TrimSpace(actorUserID)
+	workspaceID = strings.TrimSpace(workspaceID)
+	if actorUserID == "" || workspaceID == "" {
+		return fmt.Errorf("%w: actor_user_id and workspace_id are required", ErrInvalidInput)
+	}
+	if err := validateData(data); err != nil {
+		return fmt.Errorf("update workspace data: %w", err)
+	}
+	if err := s.store.updateWorkspaceData(ctx, actorUserID, workspaceID, data); err != nil {
+		return fmt.Errorf("update workspace data: %w", err)
+	}
+	return nil
 }
 
 // DeleteWorkspace permanently deletes workspaceID and all of its memberships

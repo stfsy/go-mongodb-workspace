@@ -12,8 +12,8 @@ github.com/oneweave/event-id v1.1.0 h1:oVL+wCbMpDKLkJ7NSuUPfR/t40siXCth83ZDF9Z0J
 github.com/oneweave/event-id v1.1.0/go.mod h1:s1FGAKBZx8TFI+LVudaylirxmWLctbM2l3DhvDmd1eU=
 github.com/stfsy/go-jwt-cookie v1.5.0 h1:tRneKEXDR9BtsuozyUsd5IEnr1siTdFntdYZkVYJ27M=
 github.com/stfsy/go-jwt-cookie v1.5.0/go.mod h1:1cT8UL/4a5wIDyKC78VLuwbJlGVUx7Pgxubbl9/0I+A=
-github.com/stfsy/go-mongodb-queries v1.0.0 h1:eUis8JfIxeV60azf1k8kVIAnhiRf9N6Z22ZIOrvW0Xc=
-github.com/stfsy/go-mongodb-queries v1.0.0/go.mod h1:xPPs0qb6RUhgO+iiW6KmS67xDsRHEsQk08kUxVLu93k=
+github.com/stfsy/go-mongodb-queries v1.1.0 h1:CNak8NxUY561qPj9PwBETBNQ2F8eTQkNaf7jkn+Z4Xs=
+github.com/stfsy/go-mongodb-queries v1.1.0/go.mod h1:UlCvq4/xjUIbIerhEhQQHVzLW3mq8vBUo0AolZ1iDdw=
 github.com/stfsy/go-mongodb-session v1.1.0 h1:pMZdNd3rkYVpFjF+ndYoF4Gb79PWHfJNdJBn92AlBgc=
 github.com/stfsy/go-mongodb-session v1.1.0/go.mod h1:R1Bawc0KJiU1Emq6TQHHk6ZkqS3m6+/58INUFWWQtvk=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
