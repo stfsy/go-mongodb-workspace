@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/stfsy/go-mongodb-workspace/compare/v1.1.0...v1.2.0) (2026-12-11)
+
+
+### Features
+
+* add PatchWorkspaceData, UpdateWorkspaceName, and ValidateMembership ([8b7e8c4](https://github.com/stfsy/go-mongodb-workspace/commit/8b7e8c453e8ffbfda51bf83cd98be4a75b7f747a))
+
 ## [1.1.0](https://github.com/stfsy/go-mongodb-workspace/compare/v1.0.0...v1.1.0) (2026-12-11)
 
 
