@@ -136,13 +136,12 @@ func (s *Service) EnsureIndexes(ctx context.Context) error {
 // CreateWorkspaceForUser creates a new workspace and assigns the user as its owner.
 func (s *Service) CreateWorkspaceForUser(ctx context.Context, input CreateWorkspaceInput) (*Workspace, *Membership, error) {
 	userID := strings.TrimSpace(input.UserID)
-	name := strings.TrimSpace(input.Name)
-
 	if userID == "" {
 		return nil, nil, fmt.Errorf("%w: user_id is required", ErrInvalidInput)
 	}
-	if name == "" {
-		return nil, nil, fmt.Errorf("%w: workspace name is required", ErrInvalidInput)
+	name, err := validateWorkspaceName(input.Name)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := validateMetadata(input.Metadata); err != nil {
 		return nil, nil, fmt.Errorf("create workspace metadata: %w", err)
@@ -190,38 +189,56 @@ func (s *Service) CreateWorkspaceForUser(ctx context.Context, input CreateWorksp
 	return cloneWorkspace(ws), cloneMembership(mem), nil
 }
 
-// IsValidMembership reports whether userID holds an active membership in workspaceID
-// satisfying minRole while workspaceID is active. Unexpected store errors are returned.
-func (s *Service) IsValidMembership(ctx context.Context, workspaceID, userID string, minRole Role) (bool, error) {
+// ValidateMembership verifies that userID holds an active membership in workspaceID
+// satisfying minRole while workspaceID is active, and returns a cloned *Membership.
+func (s *Service) ValidateMembership(ctx context.Context, workspaceID, userID string, minRole Role) (*Membership, error) {
 	workspaceID = strings.TrimSpace(workspaceID)
 	userID = strings.TrimSpace(userID)
 
 	if minRole != "" && !s.policy.isValid(minRole) {
-		return false, fmt.Errorf("%w: %q", ErrInvalidRole, minRole)
+		return nil, fmt.Errorf("%w: %q", ErrInvalidRole, minRole)
 	}
 	if workspaceID == "" || userID == "" {
-		return false, fmt.Errorf("%w: workspace_id and user_id are required", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: workspace_id and user_id are required", ErrInvalidInput)
 	}
 
 	mem, err := s.store.getMembership(ctx, workspaceID, userID)
 	if err != nil {
-		if errors.Is(err, ErrMembershipNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("lookup membership: %w", err)
+		return nil, fmt.Errorf("lookup membership: %w", err)
 	}
-	if mem.Status != StatusActive || !s.policy.satisfies(mem.Role, minRole) {
-		return false, nil
+	if mem.Status != StatusActive {
+		return nil, fmt.Errorf("membership is suspended: %w", ErrSuspendedMembership)
+	}
+	if !s.policy.satisfies(mem.Role, minRole) {
+		return nil, fmt.Errorf("membership role %q does not satisfy %q: %w", mem.Role, minRole, ErrInsufficientRole)
 	}
 
 	ws, err := s.store.getWorkspaceByID(ctx, workspaceID)
 	if err != nil {
-		if errors.Is(err, ErrWorkspaceNotFound) {
+		return nil, fmt.Errorf("lookup workspace: %w", err)
+	}
+	if ws.Status != StatusActive {
+		return nil, fmt.Errorf("workspace %q is suspended: %w", workspaceID, ErrSuspendedWorkspace)
+	}
+
+	return cloneMembership(mem), nil
+}
+
+// IsValidMembership reports whether userID holds an active membership in workspaceID
+// satisfying minRole while workspaceID is active. Unexpected store errors are returned.
+func (s *Service) IsValidMembership(ctx context.Context, workspaceID, userID string, minRole Role) (bool, error) {
+	_, err := s.ValidateMembership(ctx, workspaceID, userID, minRole)
+	if err != nil {
+		if errors.Is(err, ErrMembershipNotFound) ||
+			errors.Is(err, ErrSuspendedMembership) ||
+			errors.Is(err, ErrInsufficientRole) ||
+			errors.Is(err, ErrWorkspaceNotFound) ||
+			errors.Is(err, ErrSuspendedWorkspace) {
 			return false, nil
 		}
-		return false, fmt.Errorf("lookup workspace: %w", err)
+		return false, err
 	}
-	return ws.Status == StatusActive, nil
+	return true, nil
 }
 
 // ListUserWorkspaces returns all active workspaces and memberships belonging to userID.
@@ -390,6 +407,43 @@ func (s *Service) UpdateWorkspaceData(ctx context.Context, actorUserID, workspac
 	}
 	if err := s.store.updateWorkspaceData(ctx, actorUserID, workspaceID, data); err != nil {
 		return fmt.Errorf("update workspace data: %w", err)
+	}
+	return nil
+}
+
+// PatchWorkspaceData partially updates arbitrary non-metadata key-value data on an
+// active workspace after verifying that actorUserID holds an active management role
+// (RoleAdmin or RoleOwner). Non-nil values set data.<key>; nil values unset data.<key>.
+// An empty patch still enforces authorization and workspace status, then returns without mutating.
+func (s *Service) PatchWorkspaceData(ctx context.Context, actorUserID, workspaceID string, patch map[string]*string) error {
+	actorUserID = strings.TrimSpace(actorUserID)
+	workspaceID = strings.TrimSpace(workspaceID)
+	if actorUserID == "" || workspaceID == "" {
+		return fmt.Errorf("%w: actor_user_id and workspace_id are required", ErrInvalidInput)
+	}
+	if err := validateDataPatch(patch); err != nil {
+		return fmt.Errorf("patch workspace data: %w", err)
+	}
+	if err := s.store.patchWorkspaceData(ctx, actorUserID, workspaceID, patch); err != nil {
+		return fmt.Errorf("patch workspace data: %w", err)
+	}
+	return nil
+}
+
+// UpdateWorkspaceName updates the name of an active workspace after verifying that
+// actorUserID holds an active management role (RoleAdmin or RoleOwner).
+func (s *Service) UpdateWorkspaceName(ctx context.Context, actorUserID, workspaceID, name string) error {
+	actorUserID = strings.TrimSpace(actorUserID)
+	workspaceID = strings.TrimSpace(workspaceID)
+	if actorUserID == "" || workspaceID == "" {
+		return fmt.Errorf("%w: actor_user_id and workspace_id are required", ErrInvalidInput)
+	}
+	trimmedName, err := validateWorkspaceName(name)
+	if err != nil {
+		return err
+	}
+	if err := s.store.updateWorkspaceName(ctx, actorUserID, workspaceID, trimmedName); err != nil {
+		return fmt.Errorf("update workspace name: %w", err)
 	}
 	return nil
 }

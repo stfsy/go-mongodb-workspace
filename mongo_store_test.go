@@ -342,7 +342,7 @@ func TestMongoStore_WorkspaceData(t *testing.T) {
 
 	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_member", ws.ID, map[string]string{"k": "v"}), ErrInsufficientRole)
 	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_outsider", ws.ID, map[string]string{"k": "v"}), ErrMembershipNotFound)
-	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", "ws_missing", map[string]string{"k": "v"}), ErrWorkspaceNotFound)
+	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", "ws_missing", map[string]string{"k": "v"}), ErrMembershipNotFound)
 	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, map[string]string{"bad.key": "v"}), ErrInvalidData)
 
 	require.NoError(t, svc.UpdateWorkspaceData(ctx, "usr_admin", ws.ID, map[string]string{"region": "us-east", "tier": "pro"}))
@@ -363,4 +363,52 @@ func TestMongoStore_WorkspaceData(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.ErrorIs(t, svc.UpdateWorkspaceData(ctx, "usr_owner", ws.ID, map[string]string{"k": "v"}), ErrSuspendedWorkspace)
+}
+
+func TestMongoStore_PatchDataNameAndValidateMembership(t *testing.T) {
+	db, cleanup := getTestMongoDatabase(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	svc, err := NewService(db, MongoConfig{DisableTransactions: true})
+	require.NoError(t, err)
+	require.NoError(t, svc.EnsureIndexes(ctx))
+
+	ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_owner",
+		Name:   "Initial Name",
+		Data:   map[string]string{"keep": "1", "drop": "2", "edit": "old"},
+	})
+	require.NoError(t, err)
+
+	_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_admin", RoleAdmin)
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_owner", ws.ID, "usr_member", RoleMember)
+	require.NoError(t, err)
+
+	// PatchWorkspaceData sets and unsets individual keys without replacing the map.
+	newVal := "new"
+	addedVal := "4"
+	require.NoError(t, svc.PatchWorkspaceData(ctx, "usr_admin", ws.ID, map[string]*string{
+		"edit":  &newVal,
+		"added": &addedVal,
+		"drop":  nil,
+	}))
+	got, err := svc.GetWorkspaceByID(ctx, ws.ID)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"keep": "1", "edit": "new", "added": "4"}, got.Data)
+
+	// UpdateWorkspaceName updates name with RBAC enforcement.
+	assert.ErrorIs(t, svc.UpdateWorkspaceName(ctx, "usr_member", ws.ID, "Blocked"), ErrInsufficientRole)
+	require.NoError(t, svc.UpdateWorkspaceName(ctx, "usr_admin", ws.ID, "Updated Name"))
+	got, err = svc.GetWorkspaceByID(ctx, ws.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Updated Name", got.Name)
+
+	// ValidateMembership returns membership with role without scanning all user workspaces.
+	mem, err := svc.ValidateMembership(ctx, ws.ID, "usr_admin", RoleAdmin)
+	require.NoError(t, err)
+	assert.Equal(t, RoleAdmin, mem.Role)
+	_, err = svc.ValidateMembership(ctx, ws.ID, "usr_member", RoleAdmin)
+	assert.ErrorIs(t, err, ErrInsufficientRole)
 }

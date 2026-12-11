@@ -17,6 +17,7 @@ const (
 	maxMetadataKeyLen   = 128
 	maxMetadataValueLen = 4096
 	maxRoleLen          = 64
+	maxWorkspaceNameLen = 256
 
 	defaultOwnerLevel  = 300
 	defaultAdminLevel  = 200
@@ -298,10 +299,47 @@ func validateMetadata(m map[string]string) error {
 	return nil
 }
 
+// validateWorkspaceName trims and validates a workspace name against length, UTF-8, and control-character rules.
+func validateWorkspaceName(name string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: workspace name is required", ErrInvalidInput)
+	}
+	if len(trimmed) > maxWorkspaceNameLen {
+		return "", fmt.Errorf("%w: workspace name exceeds %d bytes", ErrInvalidInput, maxWorkspaceNameLen)
+	}
+	if !utf8.ValidString(trimmed) {
+		return "", fmt.Errorf("%w: workspace name is not valid UTF-8", ErrInvalidInput)
+	}
+	for _, ch := range trimmed {
+		if ch == '\x00' || unicode.IsControl(ch) {
+			return "", fmt.Errorf("%w: workspace name must not contain control characters", ErrInvalidInput)
+		}
+	}
+	return trimmed, nil
+}
+
 // validateData verifies that arbitrary workspace data keys and values are BSON-safe and valid UTF-8.
 func validateData(d map[string]string) error {
 	if err := mq.ValidateStringMap(d); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidData, err)
+	}
+	return nil
+}
+
+// validateDataPatch verifies that partial workspace data patch keys are BSON-safe and
+// non-nil values are valid UTF-8.
+func validateDataPatch(patch map[string]*string) error {
+	for k, v := range patch {
+		if err := mq.ValidateMapKey(k); err != nil {
+			return fmt.Errorf("%w: map key %q: %w", ErrInvalidData, k, err)
+		}
+		if !utf8.ValidString(k) {
+			return fmt.Errorf("%w: map key %q is not valid UTF-8", ErrInvalidData, k)
+		}
+		if v != nil && !utf8.ValidString(*v) {
+			return fmt.Errorf("%w: map value for key %q is not valid UTF-8", ErrInvalidData, k)
+		}
 	}
 	return nil
 }

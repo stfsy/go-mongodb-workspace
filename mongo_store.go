@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -197,46 +198,112 @@ func (s *mongoStore) updateWorkspaceData(ctx context.Context, actorUserID, works
 }
 
 func (s *mongoStore) updateWorkspaceDataInCtx(ctx context.Context, actorUserID, workspaceID string, data map[string]string) error {
-	ws, err := s.getWorkspaceByID(ctx, workspaceID)
+	ws, err := s.authorizeWorkspaceManage(ctx, actorUserID, workspaceID)
 	if err != nil {
-		return fmt.Errorf("lookup workspace: %w", err)
-	}
-	if ws.Status != StatusActive {
-		return fmt.Errorf("workspace %q is suspended: %w", workspaceID, ErrSuspendedWorkspace)
+		return err
 	}
 
+	builder := mq.NewUpdate().SetOrUnsetStringMap("data", maps.Clone(data))
+	return s.applyWorkspaceCASUpdate(ctx, ws, builder, "update workspace data")
+}
+
+func (s *mongoStore) patchWorkspaceData(ctx context.Context, actorUserID, workspaceID string, patch map[string]*string) error {
+	if err := validateDataPatch(patch); err != nil {
+		return fmt.Errorf("patch workspace data: %w", err)
+	}
+
+	return s.runInTx(ctx, func(sc context.Context) error {
+		return s.patchWorkspaceDataInCtx(sc, actorUserID, workspaceID, patch)
+	})
+}
+
+func (s *mongoStore) patchWorkspaceDataInCtx(ctx context.Context, actorUserID, workspaceID string, patch map[string]*string) error {
+	ws, err := s.authorizeWorkspaceManage(ctx, actorUserID, workspaceID)
+	if err != nil {
+		return err
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+
+	builder := mq.NewUpdate()
+	for _, k := range slices.Sorted(maps.Keys(patch)) {
+		field := "data." + k
+		if patch[k] == nil {
+			builder.Unset(field)
+		} else {
+			builder.Set(field, *patch[k])
+		}
+	}
+
+	return s.applyWorkspaceCASUpdate(ctx, ws, builder, "patch workspace data")
+}
+
+func (s *mongoStore) updateWorkspaceName(ctx context.Context, actorUserID, workspaceID, name string) error {
+	trimmedName, err := validateWorkspaceName(name)
+	if err != nil {
+		return err
+	}
+
+	return s.runInTx(ctx, func(sc context.Context) error {
+		return s.updateWorkspaceNameInCtx(sc, actorUserID, workspaceID, trimmedName)
+	})
+}
+
+func (s *mongoStore) updateWorkspaceNameInCtx(ctx context.Context, actorUserID, workspaceID, name string) error {
+	ws, err := s.authorizeWorkspaceManage(ctx, actorUserID, workspaceID)
+	if err != nil {
+		return err
+	}
+
+	builder := mq.NewUpdate().Set("name", name)
+	return s.applyWorkspaceCASUpdate(ctx, ws, builder, "update workspace name")
+}
+
+func (s *mongoStore) authorizeWorkspaceManage(ctx context.Context, actorUserID, workspaceID string) (*Workspace, error) {
+	// Verify membership and role before workspace lookup to prevent workspace-existence/status probing.
 	actorMem, err := s.getMembership(ctx, workspaceID, actorUserID)
 	if err != nil {
-		return fmt.Errorf("lookup actor membership: %w", err)
+		return nil, fmt.Errorf("lookup actor membership: %w", err)
 	}
 	if actorMem.Status != StatusActive {
-		return fmt.Errorf("actor membership is suspended: %w", ErrSuspendedMembership)
+		return nil, fmt.Errorf("actor membership is suspended: %w", ErrSuspendedMembership)
 	}
 	if !s.policy.canManage(actorMem.Role) {
-		return fmt.Errorf("actor role %q is below minimum management role: %w", actorMem.Role, ErrInsufficientRole)
+		return nil, fmt.Errorf("actor role %q is below minimum management role: %w", actorMem.Role, ErrInsufficientRole)
 	}
 
+	ws, err := s.getWorkspaceByID(ctx, workspaceID)
+	if err != nil {
+		return nil, fmt.Errorf("lookup workspace: %w", err)
+	}
+	if ws.Status != StatusActive {
+		return nil, fmt.Errorf("workspace %q is suspended: %w", workspaceID, ErrSuspendedWorkspace)
+	}
+	return ws, nil
+}
+
+func (s *mongoStore) applyWorkspaceCASUpdate(ctx context.Context, ws *Workspace, builder *mq.Update, op string) error {
 	filter, err := mq.And(
 		mq.Eq("_id", ws.ID),
 		mq.Eq("status", StatusActive),
 		mq.Eq("version", ws.Version),
 	).Build()
 	if err != nil {
-		return fmt.Errorf("build workspace data cas filter: %w", err)
+		return fmt.Errorf("build %s cas filter: %w", op, err)
 	}
 
-	update, err := mq.NewUpdate().
+	update, err := builder.
 		Set("version", ws.Version+1).
 		Set("updated_at", time.Now().UTC()).
-		SetOrUnsetStringMap("data", maps.Clone(data)).
 		Build()
 	if err != nil {
-		return fmt.Errorf("build workspace data update: %w", err)
+		return fmt.Errorf("build %s update: %w", op, err)
 	}
 
 	res, err := s.workspaces.UpdateOne(ctx, filter, update)
 	if err != nil {
-		return fmt.Errorf("update workspace data: %w", err)
+		return fmt.Errorf("%s: %w", op, err)
 	}
 	if res.MatchedCount == 0 {
 		return ErrConcurrentModification
