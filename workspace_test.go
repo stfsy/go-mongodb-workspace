@@ -313,6 +313,32 @@ func (m *memoryStore) removeMembership(_ context.Context, actorUserID, workspace
 	return nil
 }
 
+func (m *memoryStore) deleteWorkspace(_ context.Context, actorUserID, workspaceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.workspaces[workspaceID]; !ok {
+		return ErrWorkspaceNotFound
+	}
+	actorMem, ok := m.memberships[memKey(workspaceID, actorUserID)]
+	if !ok {
+		return ErrMembershipNotFound
+	}
+	if actorMem.Status != StatusActive {
+		return ErrSuspendedMembership
+	}
+	if actorMem.Role != RoleOwner {
+		return ErrInsufficientRole
+	}
+
+	delete(m.workspaces, workspaceID)
+	for k, mem := range m.memberships {
+		if mem.WorkspaceID == workspaceID {
+			delete(m.memberships, k)
+		}
+	}
+	return nil
+}
+
 func newTestService(t *testing.T) (*Service, *memoryStore) {
 	t.Helper()
 	st := newMemoryStore()
@@ -1087,4 +1113,121 @@ func TestRequireWorkspace_Middleware(t *testing.T) {
 	withIdentity(" usr_owner ", " "+ws.ID+" ")(handler).ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Contains(t, rec.Body.String(), ws.ID)
+}
+
+func TestService_DeleteWorkspace(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("input validation", func(t *testing.T) {
+		svc, _ := newTestService(t)
+		assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "", "ws_1"), ErrInvalidInput)
+		assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "   ", "ws_1"), ErrInvalidInput)
+		assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "usr_1", ""), ErrInvalidInput)
+		assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "usr_1", "   "), ErrInvalidInput)
+	})
+
+	t.Run("not found and authorization checks", func(t *testing.T) {
+		svc, st := newTestService(t)
+		roleModerator := Role("moderator")
+		svcCustom, err := newServiceWithStore(st, WithAdditionalRoles(map[Role]int{roleModerator: 250}))
+		require.NoError(t, err)
+
+		ws, _, err := svcCustom.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+			UserID: "usr_owner",
+			Name:   "Alpha",
+		})
+		require.NoError(t, err)
+
+		_, err = svcCustom.AddMembership(ctx, "usr_owner", ws.ID, "usr_admin", RoleAdmin)
+		require.NoError(t, err)
+		_, err = svcCustom.AddMembership(ctx, "usr_owner", ws.ID, "usr_member", RoleMember)
+		require.NoError(t, err)
+		_, err = svcCustom.AddMembership(ctx, "usr_owner", ws.ID, "usr_mod", roleModerator)
+		require.NoError(t, err)
+		_, err = svcCustom.AddMembership(ctx, "usr_owner", ws.ID, "usr_susp_owner", RoleOwner)
+		require.NoError(t, err)
+
+		st.mu.Lock()
+		st.memberships[memKey(ws.ID, "usr_susp_owner")].Status = StatusSuspended
+		st.mu.Unlock()
+
+		assert.ErrorIs(t, svcCustom.DeleteWorkspace(ctx, "usr_owner", "ws_missing"), ErrWorkspaceNotFound)
+		assert.ErrorIs(t, svcCustom.DeleteWorkspace(ctx, "usr_outsider", ws.ID), ErrMembershipNotFound)
+		assert.ErrorIs(t, svcCustom.DeleteWorkspace(ctx, "usr_susp_owner", ws.ID), ErrSuspendedMembership)
+		assert.ErrorIs(t, svcCustom.DeleteWorkspace(ctx, "usr_member", ws.ID), ErrInsufficientRole)
+		assert.ErrorIs(t, svcCustom.DeleteWorkspace(ctx, "usr_admin", ws.ID), ErrInsufficientRole)
+		assert.ErrorIs(t, svcCustom.DeleteWorkspace(ctx, "usr_mod", ws.ID), ErrInsufficientRole)
+
+		// Workspace and memberships remain intact after rejected attempts.
+		got, err := svc.GetWorkspaceByID(ctx, ws.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ws.ID, got.ID)
+	})
+
+	t.Run("hard-deletes workspace and all memberships while isolating other workspaces", func(t *testing.T) {
+		svc, st := newTestService(t)
+
+		wsTarget, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+			UserID:   "usr_owner",
+			Name:     "Erase Me",
+			Metadata: map[string]string{"gdpr": "erasure"},
+		})
+		require.NoError(t, err)
+		_, err = svc.AddMembership(ctx, "usr_owner", wsTarget.ID, "usr_member", RoleMember)
+		require.NoError(t, err)
+
+		wsOther, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+			UserID: "usr_owner",
+			Name:   "Keep Me",
+		})
+		require.NoError(t, err)
+		_, err = svc.AddMembership(ctx, "usr_owner", wsOther.ID, "usr_member", RoleMember)
+		require.NoError(t, err)
+
+		// Whitespace-trimmed IDs succeed even for sole/multi-member erasure.
+		require.NoError(t, svc.DeleteWorkspace(ctx, " usr_owner ", " "+wsTarget.ID+" "))
+
+		_, err = svc.GetWorkspaceByID(ctx, wsTarget.ID)
+		assert.ErrorIs(t, err, ErrWorkspaceNotFound)
+
+		valid, err := svc.IsValidMembership(ctx, wsTarget.ID, "usr_owner", RoleMember)
+		require.NoError(t, err)
+		assert.False(t, valid)
+
+		valid, err = svc.IsValidMembership(ctx, wsTarget.ID, "usr_member", RoleMember)
+		require.NoError(t, err)
+		assert.False(t, valid)
+
+		ownerWorkspaces, err := svc.ListUserWorkspaces(ctx, "usr_owner")
+		require.NoError(t, err)
+		require.Len(t, ownerWorkspaces, 1)
+		assert.Equal(t, wsOther.ID, ownerWorkspaces[0].Workspace.ID)
+
+		memberWorkspaces, err := svc.ListUserWorkspaces(ctx, "usr_member")
+		require.NoError(t, err)
+		require.Len(t, memberWorkspaces, 1)
+		assert.Equal(t, wsOther.ID, memberWorkspaces[0].Workspace.ID)
+
+		remaining, err := st.listWorkspaceMemberships(ctx, wsTarget.ID)
+		require.NoError(t, err)
+		assert.Empty(t, remaining)
+	})
+
+	t.Run("allows active owner to delete suspended workspace", func(t *testing.T) {
+		svc, st := newTestService(t)
+		ws, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+			UserID: "usr_owner",
+			Name:   "Suspended Org",
+		})
+		require.NoError(t, err)
+
+		st.mu.Lock()
+		st.workspaces[ws.ID].Status = StatusSuspended
+		st.mu.Unlock()
+
+		require.NoError(t, svc.DeleteWorkspace(ctx, "usr_owner", ws.ID))
+
+		_, err = svc.GetWorkspaceByID(ctx, ws.ID)
+		assert.ErrorIs(t, err, ErrWorkspaceNotFound)
+	})
 }

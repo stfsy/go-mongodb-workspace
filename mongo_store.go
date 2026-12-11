@@ -187,6 +187,55 @@ func (s *mongoStore) updateWorkspaceMetadata(ctx context.Context, workspaceID st
 	return nil
 }
 
+func (s *mongoStore) deleteWorkspace(ctx context.Context, actorUserID, workspaceID string) error {
+	return s.runInTx(ctx, func(sc context.Context) error {
+		return s.deleteWorkspaceInCtx(sc, actorUserID, workspaceID)
+	})
+}
+
+func (s *mongoStore) deleteWorkspaceInCtx(ctx context.Context, actorUserID, workspaceID string) error {
+	ws, err := s.getWorkspaceByID(ctx, workspaceID)
+	if err != nil {
+		return fmt.Errorf("lookup workspace: %w", err)
+	}
+
+	actorMem, err := s.getMembership(ctx, workspaceID, actorUserID)
+	if err != nil {
+		return fmt.Errorf("lookup actor membership: %w", err)
+	}
+	if actorMem.Status != StatusActive {
+		return fmt.Errorf("actor membership is suspended: %w", ErrSuspendedMembership)
+	}
+	if actorMem.Role != RoleOwner {
+		return fmt.Errorf("actor role %q cannot delete workspace: %w", actorMem.Role, ErrInsufficientRole)
+	}
+
+	wsFilter, err := mq.And(
+		mq.Eq("_id", ws.ID),
+		mq.Eq("version", ws.Version),
+	).Build()
+	if err != nil {
+		return fmt.Errorf("build workspace delete cas filter: %w", err)
+	}
+
+	res, err := s.workspaces.DeleteOne(ctx, wsFilter)
+	if err != nil {
+		return fmt.Errorf("delete workspace: %w", err)
+	}
+	if res.DeletedCount == 0 {
+		return ErrConcurrentModification
+	}
+
+	memFilter, err := mq.Eq("workspace_id", workspaceID).Build()
+	if err != nil {
+		return fmt.Errorf("build workspace memberships delete filter: %w", err)
+	}
+	if _, err := s.memberships.DeleteMany(ctx, memFilter); err != nil {
+		return fmt.Errorf("delete workspace memberships: %w", err)
+	}
+	return nil
+}
+
 func (s *mongoStore) getMembership(ctx context.Context, workspaceID, userID string) (*Membership, error) {
 	filter, err := mq.And(
 		mq.Eq("workspace_id", workspaceID),

@@ -371,3 +371,21 @@ func (s *Service) UpdateWorkspaceMetadata(ctx context.Context, workspaceID strin
 	}
 	return s.store.updateWorkspaceMetadata(ctx, workspaceID, metadata)
 }
+
+// DeleteWorkspace permanently deletes workspaceID and all of its memberships
+// for GDPR/data-privacy erasure after verifying that actorUserID holds an
+// active RoleOwner membership. Suspended workspaces may also be deleted by an
+// active owner.
+func (s *Service) DeleteWorkspace(ctx context.Context, actorUserID, workspaceID string) error {
+	actorUserID = strings.TrimSpace(actorUserID)
+	workspaceID = strings.TrimSpace(workspaceID)
+
+	if actorUserID == "" || workspaceID == "" {
+		return fmt.Errorf("%w: actor_user_id and workspace_id are required", ErrInvalidInput)
+	}
+
+	if err := s.store.deleteWorkspace(ctx, actorUserID, workspaceID); err != nil {
+		return fmt.Errorf("delete workspace: %w", err)
+	}
+	return nil
+}

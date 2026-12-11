@@ -30,6 +30,7 @@ type store interface {
 	getWorkspaceByID(ctx context.Context, id string) (*Workspace, error)
 	createWorkspace(ctx context.Context, ws *Workspace) error
 	updateWorkspaceMetadata(ctx context.Context, workspaceID string, metadata map[string]string) error
+	deleteWorkspace(ctx context.Context, actorUserID, workspaceID string) error
 
 	// Membership operations
 	getMembership(ctx context.Context, workspaceID, userID string) (*Membership, error)

@@ -235,3 +235,75 @@ func TestMongoStore_LifecycleAndIndexes(t *testing.T) {
 	_, _, err = txSvc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{UserID: "usr_tx", Name: "Tx Org"})
 	assert.Error(t, err)
 }
+
+func TestMongoStore_DeleteWorkspace(t *testing.T) {
+	db, cleanup := getTestMongoDatabase(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	st, err := newMongoStore(db, defaultRolePolicy(), MongoConfig{DisableTransactions: true})
+	require.NoError(t, err)
+	require.NoError(t, st.ensureIndexes(ctx))
+
+	svc, err := NewService(db, MongoConfig{DisableTransactions: true})
+	require.NoError(t, err)
+
+	wsTarget, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID:   "usr_owner",
+		Name:     "Mongo Delete Target",
+		Metadata: map[string]string{"gdpr": "erasure"},
+	})
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_owner", wsTarget.ID, "usr_admin", RoleAdmin)
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_owner", wsTarget.ID, "usr_member", RoleMember)
+	require.NoError(t, err)
+	_, err = svc.AddMembership(ctx, "usr_owner", wsTarget.ID, "usr_susp_owner", RoleOwner)
+	require.NoError(t, err)
+
+	suspFilter, err := mq.And(mq.Eq("workspace_id", wsTarget.ID), mq.Eq("user_id", "usr_susp_owner")).Build()
+	require.NoError(t, err)
+	suspUpd, err := mq.NewUpdate().Set("status", StatusSuspended).Build()
+	require.NoError(t, err)
+	_, err = st.memberships.UpdateOne(ctx, suspFilter, suspUpd)
+	require.NoError(t, err)
+
+	wsKeep, _, err := svc.CreateWorkspaceForUser(ctx, CreateWorkspaceInput{
+		UserID: "usr_owner",
+		Name:   "Mongo Keep",
+	})
+	require.NoError(t, err)
+
+	// Authorization & not-found checks.
+	assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "usr_owner", "ws_missing"), ErrWorkspaceNotFound)
+	assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "usr_outsider", wsTarget.ID), ErrMembershipNotFound)
+	assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "usr_susp_owner", wsTarget.ID), ErrSuspendedMembership)
+	assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "usr_admin", wsTarget.ID), ErrInsufficientRole)
+	assert.ErrorIs(t, svc.DeleteWorkspace(ctx, "usr_member", wsTarget.ID), ErrInsufficientRole)
+
+	// Active owner deletes active workspace and all its memberships.
+	require.NoError(t, svc.DeleteWorkspace(ctx, "usr_owner", wsTarget.ID))
+
+	_, err = svc.GetWorkspaceByID(ctx, wsTarget.ID)
+	assert.ErrorIs(t, err, ErrWorkspaceNotFound)
+	remaining, err := st.listWorkspaceMemberships(ctx, wsTarget.ID)
+	require.NoError(t, err)
+	assert.Empty(t, remaining)
+
+	// Unrelated workspace remains intact.
+	kept, err := svc.GetWorkspaceByID(ctx, wsKeep.ID)
+	require.NoError(t, err)
+	assert.Equal(t, wsKeep.ID, kept.ID)
+
+	// Active owner can also delete a suspended workspace (GDPR erasure).
+	wsSuspFilter, err := mq.Eq("_id", wsKeep.ID).Build()
+	require.NoError(t, err)
+	wsSuspUpd, err := mq.NewUpdate().Set("status", StatusSuspended).Build()
+	require.NoError(t, err)
+	_, err = st.workspaces.UpdateOne(ctx, wsSuspFilter, wsSuspUpd)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.DeleteWorkspace(ctx, "usr_owner", wsKeep.ID))
+	_, err = svc.GetWorkspaceByID(ctx, wsKeep.ID)
+	assert.ErrorIs(t, err, ErrWorkspaceNotFound)
+}
