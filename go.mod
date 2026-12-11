@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/oneweave/event-id v1.1.0
 	github.com/stfsy/go-mongodb-queries v1.1.0
-	github.com/stfsy/go-mongodb-session v1.1.0
+	github.com/stfsy/go-mongodb-session/v2 v2.0.1
 	github.com/stretchr/testify v1.12.1
 	go.mongodb.org/mongo-driver/v2 v2.11.0
 )

@@ -10,7 +10,7 @@ import (
 	"path"
 	"strings"
 
-	session "github.com/stfsy/go-mongodb-session"
+	session "github.com/stfsy/go-mongodb-session/v2"
 )
 
 // IdentityResolver extracts authenticated user ID and active workspace ID from request context.

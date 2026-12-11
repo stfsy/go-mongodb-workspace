@@ -14,8 +14,8 @@ github.com/stfsy/go-jwt-cookie v1.5.0 h1:tRneKEXDR9BtsuozyUsd5IEnr1siTdFntdYZkVY
 github.com/stfsy/go-jwt-cookie v1.5.0/go.mod h1:1cT8UL/4a5wIDyKC78VLuwbJlGVUx7Pgxubbl9/0I+A=
 github.com/stfsy/go-mongodb-queries v1.1.0 h1:CNak8NxUY561qPj9PwBETBNQ2F8eTQkNaf7jkn+Z4Xs=
 github.com/stfsy/go-mongodb-queries v1.1.0/go.mod h1:UlCvq4/xjUIbIerhEhQQHVzLW3mq8vBUo0AolZ1iDdw=
-github.com/stfsy/go-mongodb-session v1.1.0 h1:pMZdNd3rkYVpFjF+ndYoF4Gb79PWHfJNdJBn92AlBgc=
-github.com/stfsy/go-mongodb-session v1.1.0/go.mod h1:R1Bawc0KJiU1Emq6TQHHk6ZkqS3m6+/58INUFWWQtvk=
+github.com/stfsy/go-mongodb-session/v2 v2.0.1 h1:kCM8FGDWIVzuGbX7biF9rInBbrPdH/wRoyAok+QI7R4=
+github.com/stfsy/go-mongodb-session/v2 v2.0.1/go.mod h1:NvqrKuaeEOv0Gv53Wzo5ByD4T8tr9vjpzjvv9Ia5TWY=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/xdg-go/scram v1.4.0 h1:3/wY9vMc786lAsuowR1CGxl0oVQDUWnCliDnWKhiZJs=
