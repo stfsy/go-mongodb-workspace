@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/stfsy/go-mongodb-workspace/compare/v1.2.0...v1.2.1) (2026-12-11)
+
+
+### Miscellaneous Chores
+
+* update go-mongodb-session to v2.0.1 ([d37f7f0](https://github.com/stfsy/go-mongodb-workspace/commit/d37f7f0660be6ffc0f373bb03fc7eb005d684f2f))
+
 ## [1.2.0](https://github.com/stfsy/go-mongodb-workspace/compare/v1.1.0...v1.2.0) (2026-12-11)
 
 
