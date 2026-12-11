@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.0](https://github.com/stfsy/go-mongodb-workspace/compare/v1.0.0...v1.1.0) (2026-12-11)
+
+
+### Features
+
+* add DeleteWorkspace for GDPR erasure ([5bb9942](https://github.com/stfsy/go-mongodb-workspace/commit/5bb994256aae893e6a8609095d25c4e0579f418e))
+* add Workspace.Data and UpdateWorkspaceData ([3cc844d](https://github.com/stfsy/go-mongodb-workspace/commit/3cc844d052f42f35b0bb5b36535a2abcaa07ff49))
+
 ## [1.0.0](https://github.com/stfsy/go-mongodb-workspace/compare/v0.1.0...v1.0.0) (2026-12-10)
 
 
