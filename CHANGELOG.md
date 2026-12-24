@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.2](https://github.com/stfsy/go-mongodb-workspace/compare/v1.2.1...v1.2.2) (2026-12-24)
+
+
+### Miscellaneous Chores
+
+* update stale workflow to run weekly ([84e7ea8](https://github.com/stfsy/go-mongodb-workspace/commit/84e7ea8499b907685958d8954727e2b3fbc1c1b6))
+
 ## [1.2.1](https://github.com/stfsy/go-mongodb-workspace/compare/v1.2.0...v1.2.1) (2026-12-11)
 
 
